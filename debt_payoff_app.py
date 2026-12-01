@@ -77,10 +77,11 @@ DEFAULT_SETTINGS = {
     "other_income_frequency": "biweekly",
     "income_entered_as_yearly": True,
     "appearance": "dark",
+    "semimonthly_calendar": False,
 }
 
 APP_NAME = "Debt Payoff Planner"
-APP_VERSION = "2.22"
+APP_VERSION = "2.23"
 # Startup and File → Check for Updates compare this with version.txt on main.
 GITHUB_REPO = "https://github.com/nlaero/DebtPlanner"
 UPDATE_VERSION_URL = "https://raw.githubusercontent.com/nlaero/DebtPlanner/main/version.txt"
@@ -731,6 +732,27 @@ def normalize_archives(raw):
 
 
 PAY_FREQUENCIES = ("biweekly", "semimonthly", "monthly")
+PAY_FREQUENCY_LABELS = {
+    "biweekly": "Bi-weekly",
+    "semimonthly": "Semi-monthly",
+    "monthly": "Monthly",
+}
+
+
+def pay_frequency_key(value):
+    """Stored pay frequency from a settings value or a dropdown label."""
+    text = str(value or "").strip().lower().replace(" ", "").replace("-", "")
+    aliases = {
+        "biweekly": "biweekly",
+        "semimonthly": "semimonthly",
+        "monthly": "monthly",
+    }
+    return aliases.get(text)
+
+
+def pay_frequency_label(value):
+    key = pay_frequency_key(value) or "biweekly"
+    return PAY_FREQUENCY_LABELS[key]
 
 
 def periods_per_year(frequency):
@@ -797,11 +819,61 @@ def _normalize_income_line(settings, amount_key, freq_key, already_yearly):
         settings[amount_key] = amount * 12.0
         settings[freq_key] = "monthly"
 
-def add_period(date, frequency):
+def semimonthly_days(anchor_day):
+    """Two calendar days for a semi-monthly cadence, taken from one payday.
+
+    Day 1 stays on the 1st and 16th. Day 15 stays on the 15th and 30th.
+    A short month uses its last day when the later payday does not exist.
+    """
+    day = int(anchor_day)
+    if day <= 15:
+        return day, day + 15
+    return day - 15, day
+
+
+def _date_with_day(year, month, day):
+    return datetime.date(year, month, min(int(day), month_length(year, month)))
+
+
+def add_semimonthly(date, anchor):
+    """Next semi-monthly payday. anchor keeps February from shifting the two days."""
+    anchor_day = anchor.day if isinstance(anchor, datetime.date) else int(anchor)
+    early, late = semimonthly_days(anchor_day)
+    last = month_length(date.year, date.month)
+    early_this = min(early, last)
+    late_this = min(late, last)
+    if date.day < early_this:
+        return date.replace(day=early_this)
+    if date.day < late_this:
+        return date.replace(day=late_this)
+    month = date.month + 1
+    year = date.year
+    if month > 12:
+        month = 1
+        year += 1
+    return _date_with_day(year, month, early)
+
+
+def subtract_semimonthly(date, anchor):
+    """Previous semi-monthly payday. The inverse of add_semimonthly for the same anchor."""
+    anchor_day = anchor.day if isinstance(anchor, datetime.date) else int(anchor)
+    early, late = semimonthly_days(anchor_day)
+    early_this = min(early, month_length(date.year, date.month))
+    if date.day > early_this:
+        return date.replace(day=early_this)
+    month = date.month - 1
+    year = date.year
+    if month < 1:
+        month = 12
+        year -= 1
+    return _date_with_day(year, month, late)
+
+
+def add_period(date, frequency, anchor=None):
     if frequency == "biweekly":
         return date + timedelta(days=14)
     elif frequency == "semimonthly":
-        return date + timedelta(days=15)
+        return add_semimonthly(date, anchor or date)
     else:
         month = date.month + 1
         year = date.year
@@ -882,11 +954,48 @@ def format_money_entry(value):
     return f"{sign}${int(whole):,}.{frac}"
 
 
-def parse_period_count(value):
-    number = parse_amount(value, minimum=1, maximum=2600)
-    if number is None:
+def annual_rate_from_text(text):
+    """Decimal annual rate.
+
+    0.032, 3.2, and 3.2% are all 3.2%. A number below 1, with no percent
+    sign, is already the decimal. 1 and 4.5 mean 1% and 4.5%.
+    """
+    rate = parse_amount(text, minimum=0, maximum=1000, allow_blank=True)
+    if rate is None:
         return None
-    return int(number)
+    if "%" in str(text) or rate >= 1:
+        rate = rate / 100.0
+    return rate
+
+
+def format_rate_entry(value):
+    """Show a stored decimal so opening the debt again keeps the same rate."""
+    rate = parse_amount(value, minimum=0, allow_blank=True)
+    if rate is None:
+        return ""
+    if rate >= 1:
+        percent = f"{rate * 100.0:.4f}".rstrip("0").rstrip(".")
+        return f"{percent}%"
+    text = f"{rate:.6f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def parse_period_count(value):
+    """Whole number of pay periods from 1 to 2600. A fraction is rejected, not truncated."""
+    text = str(value if value is not None else "").strip().replace(",", "").replace("$", "")
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 1 or number > 2600:
+        return None
+    if abs(number - round(number)) > 1e-9:
+        return None
+    return int(round(number))
 
 
 def sanitize_debt(debt):
@@ -948,6 +1057,7 @@ def sanitize_settings(raw):
     _normalize_income_line(settings, "other_income", "other_income_frequency", already_yearly)
     settings["income_entered_as_yearly"] = True
     settings["appearance"] = "light" if raw.get("appearance") == "light" else "dark"
+    settings["semimonthly_calendar"] = bool(raw.get("semimonthly_calendar"))
     return settings
 
 
@@ -1058,11 +1168,11 @@ def sanitize_extras(raw):
     return cleaned
 
 
-def subtract_period(date, frequency):
+def subtract_period(date, frequency, anchor=None):
     if frequency == "biweekly":
         return date - timedelta(days=14)
     elif frequency == "semimonthly":
-        return date - timedelta(days=15)
+        return subtract_semimonthly(date, anchor or date)
     month = date.month - 1
     year = date.year
     if month < 1:
@@ -1076,7 +1186,7 @@ def first_aligned_pay_of_year(anchor, frequency):
     """First pay date of anchor's year that lands on the same cadence."""
     current = anchor
     for _ in range(500):
-        prev = subtract_period(current, frequency)
+        prev = subtract_period(current, frequency, anchor)
         if prev.year != current.year:
             return current
         current = prev
@@ -1088,7 +1198,7 @@ def align_on_or_after(requested, anchor, frequency):
     if requested <= anchor:
         current = anchor
         for _ in range(500):
-            prev = subtract_period(current, frequency)
+            prev = subtract_period(current, frequency, anchor)
             if prev < requested:
                 return current
             current = prev
@@ -1097,18 +1207,28 @@ def align_on_or_after(requested, anchor, frequency):
     for _ in range(500):
         if current >= requested:
             return current
-        current = add_period(current, frequency)
+        current = add_period(current, frequency, anchor)
     return current
 
 
-def period_in_year(date, frequency):
-    first = first_aligned_pay_of_year(date, frequency)
-    number = 1
-    current = first
+def period_in_year(date, frequency, anchor=None):
+    """Pay period number inside the calendar year, counted on the plan's cadence."""
+    cadence = anchor or date
+    current = date
     for _ in range(500):
-        if current >= date:
+        prev = subtract_period(current, frequency, cadence)
+        if prev.year != current.year or prev >= current:
+            break
+        current = prev
+    number = 1
+    cursor = current
+    for _ in range(500):
+        if cursor >= date:
             return number
-        current = add_period(current, frequency)
+        nxt = add_period(cursor, frequency, cadence)
+        if nxt <= cursor:
+            break
+        cursor = nxt
         number += 1
     return number
 
@@ -1118,18 +1238,63 @@ def align_on_or_before(requested, anchor, frequency):
     if requested >= anchor:
         current = anchor
         for _ in range(500):
-            nxt = add_period(current, frequency)
+            nxt = add_period(current, frequency, anchor)
             if nxt > requested:
                 return current
             current = nxt
         return current
     current = anchor
     for _ in range(500):
-        prev = subtract_period(current, frequency)
+        prev = subtract_period(current, frequency, anchor)
         if prev <= requested:
             return prev
         current = prev
     return current
+
+
+def realign_semimonthly_extras(settings, extras_by_period):
+    """Move extras saved on the old every-15-days payday onto the calendar payday.
+
+    Runs once for a semi-monthly plan. The anchor date stays put. A later
+    15-day date moves to the calendar date at the same step, so an extra does
+    not fall off the schedule.
+    """
+    if not isinstance(settings, dict) or not isinstance(extras_by_period, dict):
+        return
+    if settings.get("frequency") != "semimonthly" or settings.get("semimonthly_calendar"):
+        return
+    anchor = parse_date(settings.get("balance_as_of") or settings.get("first_pay_date"))
+    old_dates = []
+    cursor = anchor
+    for _ in range(800):
+        old_dates.append(cursor)
+        cursor = cursor + timedelta(days=15)
+    new_dates = []
+    cursor = anchor
+    for _ in range(800):
+        new_dates.append(cursor)
+        nxt = add_period(cursor, "semimonthly", anchor)
+        if nxt <= cursor:
+            break
+        cursor = nxt
+    old_index = {day: index for index, day in enumerate(old_dates)}
+    rebuilt = {}
+    for key, value in extras_by_period.items():
+        parsed = parse_iso_date(key)
+        dest = str(key)
+        if parsed is not None and parsed in old_index:
+            index = old_index[parsed]
+            if index < len(new_dates):
+                dest = new_dates[index].isoformat()
+        if dest in rebuilt and isinstance(rebuilt[dest], dict) and isinstance(value, dict):
+            merged = dict(rebuilt[dest])
+            merged.update(value)
+            rebuilt[dest] = merged
+        else:
+            rebuilt[dest] = value
+    extras_by_period.clear()
+    extras_by_period.update(rebuilt)
+    settings["semimonthly_calendar"] = True
 
 
 def current_pay_date(settings, today=None):
@@ -1219,6 +1384,30 @@ def annual_minimum(debt):
         return 0.0
     frequency = debt.get("due_frequency") or "monthly"
     return minimum * ANNUAL_DUE_COUNTS.get(frequency, 12)
+
+
+def shown_balance(debt, schedule, settings):
+    """Balance still owed on the payday now in effect, after that day's extra.
+
+    This is the balance the Debts tab and Overview both display. The stored
+    balance stays the schedule anchor and is not rewritten here.
+    """
+    stored = parse_amount(debt.get("current"), allow_blank=True) or 0.0
+    schedule = schedule or []
+    if not schedule:
+        return stored
+    anchor = parse_date((settings or {}).get("balance_as_of") or (settings or {}).get("first_pay_date"))
+    active = current_pay_date(settings or {})
+    if anchor is None or active < anchor:
+        return stored
+    period = next((row for row in schedule if row.get("date") == active.isoformat()), None)
+    if not period:
+        return stored
+    closing = mapping_get(period.get("closings") or {}, debt.get("id"), None)
+    if closing is None:
+        return stored
+    value = parse_amount(closing, minimum=0, allow_blank=True)
+    return stored if value is None else value
 
 
 def _is_active_debt(debt):
@@ -1361,7 +1550,7 @@ def debt_free_dates_by_type(debts, settings, today=None, extras_by_period=None):
         ))
     current = start
     for _ in range(max_periods):
-        nxt = add_period(current, freq)
+        nxt = add_period(current, freq, start)
         pay_text = current.isoformat()
         logged_amounts = _logged_extra_amounts(extras_by_period, pay_text, debt_ids)
         use_logged = current <= today or bool(logged_amounts)
@@ -1487,7 +1676,7 @@ def chart_axis_ticks(start, end, frequency, plot_width, detailed=None, min_px=80
             if current > end:
                 break
             items.append((current, chart_tick_label(current, True)))
-            nxt = add_period(current, frequency)
+            nxt = add_period(current, frequency, start)
             if nxt <= current:
                 break
             current = nxt
@@ -1617,7 +1806,7 @@ def simulate_payoff(debts, settings, today=None, extras_by_period=None, minimum_
     points = [(start, dict(balances))]
     current = start
     for _ in range(max_periods):
-        nxt = add_period(current, freq)
+        nxt = add_period(current, freq, start)
         pay_text = current.isoformat()
         logged_amounts = {} if minimum_only else _logged_extra_amounts(extras_by_period, pay_text, debt_ids)
         use_logged = (not minimum_only) and (current <= today or bool(logged_amounts))
@@ -1781,29 +1970,33 @@ def interest_totals(result, debt_ids):
     return sum(result["interest"].get(did, 0.0) for did in debt_ids)
 
 
-def overview_summary(debts, settings, extras_by_period=None):
-    """Income, minimums, and DTI for active debts (current balance of $0.50 or more)."""
+def overview_summary(debts, settings, extras_by_period=None, schedule=None):
+    """Income, minimums, and DTI for debts that still have a balance now.
+
+    Remaining is the payday now in effect, after that day's extra. A debt
+    that payment brings under $0.50 is paid off and drops out of the totals.
+    """
     pay_frequency = settings.get("frequency", "biweekly")
     salary = parse_amount(settings.get("yearly_net_salary"), minimum=0, allow_blank=True) or 0.0
     spouse_freq = settings.get("spouse_income_frequency", "biweekly")
     other_freq = settings.get("other_income_frequency", "biweekly")
     spouse = parse_amount(settings.get("spouse_salary"), minimum=0, allow_blank=True) or 0.0
     other = parse_amount(settings.get("other_income"), minimum=0, allow_blank=True) or 0.0
-    salary_pay = period_amount_for_income(salary, "yearly")
+    pay_periods = periods_per_year(pay_frequency) or 12
+    salary_pay = salary / pay_periods
     spouse_pay = period_amount_for_income(spouse, spouse_freq)
     other_pay = period_amount_for_income(other, other_freq)
     yearly_total = salary + spouse + other
     monthly_income = yearly_total / 12.0
-    pay_periods = periods_per_year(pay_frequency) or 12
     by_type = {name: {"remaining": 0.0, "annual_min": 0.0} for name in OVERVIEW_TYPES}
     has_mortgage = False
     mortgage_annual = 0.0
+    open_debts = []
     for debt in debts:
-        remaining = parse_amount(debt.get("current"), allow_blank=True)
-        if remaining is None:
-            continue
+        remaining = shown_balance(debt, schedule, settings)
         if remaining < 0.5:
             continue
+        open_debts.append((debt, remaining))
         kind = _debt_type_name(debt)
         annual = annual_minimum(debt)
         by_type[kind]["remaining"] += remaining
@@ -1811,19 +2004,27 @@ def overview_summary(debts, settings, extras_by_period=None):
         if kind == "Mortgage":
             has_mortgage = True
             mortgage_annual += annual
-    dates, overall_free, by_id = debt_free_dates_by_type(
+    _dates, _overall_free, by_id = debt_free_dates_by_type(
         debts, settings, extras_by_period=extras_by_period,
     )
+
+    def _latest(members):
+        if not members:
+            return "✓"
+        dates = [by_id.get(debt.get("id"), "Never") for debt in members]
+        return "Never" if "Never" in dates else max(dates)
+
     for name, row in by_type.items():
-        row["debt_free"] = dates.get(name, "✓")
+        members = [debt for debt, _remaining in open_debts if _debt_type_name(debt) == name]
+        row["debt_free"] = _latest(members)
     by_debtor = []
-    ordered = [debt for debt in debts if _is_active_debt(debt)]
+    ordered = [debt for debt, _remaining in open_debts]
     ordered.sort(key=_payoff_rank_key)
+    remaining_by_id = {debt.get("id"): remaining for debt, remaining in open_debts}
     for debt in ordered:
-        remaining = parse_amount(debt.get("current"), allow_blank=True) or 0.0
         by_debtor.append({
             "name": debt.get("short_name") or f"Debt {debt.get('id')}",
-            "remaining": remaining,
+            "remaining": remaining_by_id.get(debt.get("id"), 0.0),
             "annual_min": annual_minimum(debt),
             "debt_free": by_id.get(debt.get("id"), "Never"),
         })
@@ -1831,6 +2032,7 @@ def overview_summary(debts, settings, extras_by_period=None):
     annual_total = sum(row["annual_min"] for row in by_type.values())
     monthly_min = annual_total / 12.0
     per_pay = annual_total / pay_periods if pay_periods else 0.0
+    pay_income = salary_pay + spouse_pay + other_pay
     if monthly_income <= 0:
         front_dti = "—"
         back_dti = "—"
@@ -1847,7 +2049,7 @@ def overview_summary(debts, settings, extras_by_period=None):
         "salary_pay": salary_pay,
         "spouse_pay": spouse_pay,
         "other_pay": other_pay,
-        "pay_income": None,
+        "pay_income": pay_income,
         "salary_monthly": salary / 12.0,
         "spouse_monthly": spouse / 12.0,
         "other_monthly": other / 12.0,
@@ -1862,7 +2064,7 @@ def overview_summary(debts, settings, extras_by_period=None):
         "front_dti": front_dti,
         "back_dti": back_dti,
         "has_mortgage": has_mortgage,
-        "debt_free_overall": overall_free,
+        "debt_free_overall": _latest([debt for debt, _remaining in open_debts]),
     }
 
 
@@ -1888,6 +2090,10 @@ def parse_month_day(value):
     except ValueError:
         return None
     if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    # February 29 is a real due day. February 30–31 and April 31 are not.
+    limit = 29 if month == 2 else month_length(2023, month)
+    if day > limit:
         return None
     return month, day
 
@@ -1965,12 +2171,46 @@ def monthly_due_dates(due_day, period_start, next_period):
     return found
 
 
+def _semimonthly_occurrences(anchor, period_start, next_period):
+    """Semi-monthly due dates in [period_start, next_period), on the anchor's two calendar days."""
+    if next_period <= period_start:
+        return []
+    cursor = anchor
+    for _ in range(2000):
+        if cursor < next_period:
+            break
+        prev = subtract_semimonthly(cursor, anchor)
+        if prev >= cursor:
+            return []
+        cursor = prev
+    for _ in range(2000):
+        if cursor < period_start:
+            break
+        prev = subtract_semimonthly(cursor, anchor)
+        if prev >= cursor:
+            break
+        cursor = prev
+    found = []
+    for _ in range(8):
+        if cursor >= next_period:
+            break
+        if cursor >= period_start:
+            found.append(cursor)
+        nxt = add_semimonthly(cursor, anchor)
+        if nxt <= cursor:
+            break
+        cursor = nxt
+    return found
+
+
 def occurrences_between(anchor, frequency, period_start, next_period):
     """Due dates on or after period_start and before the next pay period."""
     if next_period <= period_start:
         return []
     if frequency == "monthly":
         return monthly_due_dates(anchor.day, period_start, next_period)
+    if frequency == "semimonthly":
+        return _semimonthly_occurrences(anchor, period_start, next_period)
     step = DUE_INTERVAL_DAYS.get(frequency)
     if not step:
         return []
@@ -2050,7 +2290,7 @@ def calculate_schedule(debts, settings, extras_by_period, archives=None):
     walked = 0
     while cursor > display_start and walked < 2600:
         walked += 1
-        prev = subtract_period(cursor, freq)
+        prev = subtract_period(cursor, freq, anchor)
         extras = mapping_get(extras_by_period, prev.isoformat(), {})
         if not isinstance(extras, dict):
             extras = {}
@@ -2077,7 +2317,7 @@ def calculate_schedule(debts, settings, extras_by_period, archives=None):
     safety = 0
     while produced < n_periods and safety < n_periods + 2600:
         safety += 1
-        nxt = add_period(current, freq)
+        nxt = add_period(current, freq, anchor)
         if nxt <= current:
             break
         if current in archived:
@@ -2130,13 +2370,19 @@ def calculate_schedule(debts, settings, extras_by_period, archives=None):
             closings[did] = ending
             period_extras[did] = extra
             total_extra += extra
-            shown = round(bal, 2) if (start and current == start) else ending
+            # A payday that has not arrived shows the opening balance, so it
+            # matches the typed Balances As Of figure. On that day it shows
+            # the balance after the minimum, interest, and extra.
+            if (start and current == start) or current > datetime.date.today():
+                shown = round(bal, 2)
+            else:
+                shown = ending
             new_balances[did] = shown
             total_debt += shown
 
         schedule.append({
             "index": len(schedule),
-            "period": period_in_year(current, freq),
+            "period": period_in_year(current, freq, anchor),
             "year": current.year,
             "date": current.isoformat(),
             "extras": period_extras,
@@ -2469,8 +2715,7 @@ class DebtPayoffApp:
             self.appearance_var.set("Dark" if mode == "dark" else "Light")
             self._settings_lock = locked
         if refresh:
-            self._mark_views_dirty()
-            self._refresh_visible()
+            self._refresh_all_views()
             self._redraw_chart_surface()
         self._align_snowball()
 
@@ -2850,8 +3095,19 @@ class DebtPayoffApp:
     def _mark_views_dirty(self):
         self._views_dirty = {"Pay Schedule", "Debts", "Overview", "Charts", "Interest", "Archives"}
 
+    def _refresh_all_views(self):
+        """Repaint every page from the latest calculation, not only the open tab."""
+        self.refresh_schedule_tree()
+        self.refresh_debt_tree()
+        self.refresh_overview()
+        self.refresh_charts()
+        self.refresh_archives()
+        dirty = getattr(self, "_views_dirty", None)
+        if dirty is not None:
+            dirty.clear()
+
     def _refresh_visible(self):
-        """Paint the open tab. Hidden tabs wait until the user selects them."""
+        """Paint the open tab when a hidden page was left stale."""
         dirty = getattr(self, "_views_dirty", None)
         if not dirty or not hasattr(self, "notebook"):
             return
@@ -3273,10 +3529,10 @@ class DebtPayoffApp:
         salary_entry.bind("<Return>", self._commit_settings)
         self.settings_salary = salary_entry
         AppLabel(salary_row, text="Pay Frequency").pack(side="left", padx=(12, 0))
-        self.freq_var = tk.StringVar(value=self.settings["frequency"])
+        self.freq_var = tk.StringVar(value=pay_frequency_label(self.settings.get("frequency")))
         freq_combo = AppCombo(
             salary_row, textvariable=self.freq_var,
-            values=list(PAY_FREQUENCIES),
+            values=[PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES],
             state="readonly", width=14,
         )
         freq_combo.pack(side="left", padx=(8, 0))
@@ -3294,12 +3550,12 @@ class DebtPayoffApp:
         self.settings_spouse = spouse_entry
         AppLabel(spouse_row, text="Pay Frequency").pack(side="left", padx=(12, 0))
         spouse_freq_value = self.settings.get("spouse_income_frequency", "biweekly")
-        if spouse_freq_value not in PAY_FREQUENCIES:
+        if pay_frequency_key(spouse_freq_value) not in PAY_FREQUENCIES:
             spouse_freq_value = "biweekly"
-        self.spouse_freq_var = tk.StringVar(value=spouse_freq_value)
+        self.spouse_freq_var = tk.StringVar(value=pay_frequency_label(spouse_freq_value))
         spouse_freq = AppCombo(
             spouse_row, textvariable=self.spouse_freq_var,
-            values=list(PAY_FREQUENCIES),
+            values=[PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES],
             state="readonly", width=14,
         )
         spouse_freq.pack(side="left", padx=(8, 0))
@@ -3317,12 +3573,12 @@ class DebtPayoffApp:
         self.settings_other = other_entry
         AppLabel(other_row, text="Pay Frequency").pack(side="left", padx=(12, 0))
         other_freq_value = self.settings.get("other_income_frequency", "biweekly")
-        if other_freq_value not in PAY_FREQUENCIES:
+        if pay_frequency_key(other_freq_value) not in PAY_FREQUENCIES:
             other_freq_value = "biweekly"
-        self.other_freq_var = tk.StringVar(value=other_freq_value)
+        self.other_freq_var = tk.StringVar(value=pay_frequency_label(other_freq_value))
         other_freq = AppCombo(
             other_row, textvariable=self.other_freq_var,
-            values=list(PAY_FREQUENCIES),
+            values=[PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES],
             state="readonly", width=14,
         )
         other_freq.pack(side="left", padx=(8, 0))
@@ -3560,7 +3816,9 @@ class DebtPayoffApp:
     def refresh_overview(self):
         if not hasattr(self, "overview_debtor_sheet"):
             return
-        summary = overview_summary(self.debts, self.settings, self.extras_by_period)
+        summary = overview_summary(
+            self.debts, self.settings, self.extras_by_period, schedule=getattr(self, "schedule", None),
+        )
         money = lambda value: f"${value:,.2f}"
         self.overview_salary_year.set(money(summary["salary_yearly"]))
         self.overview_salary_pay.set(money(summary["salary_pay"]))
@@ -3578,11 +3836,7 @@ class DebtPayoffApp:
         self.overview_back_dti.set(summary["back_dti"])
         self.overview_monthly_min.set(money(summary["monthly_min"]))
         frequency = self.settings.get("frequency", "biweekly")
-        freq_label = {
-            "biweekly": "Bi-Weekly",
-            "semimonthly": "Semi-Monthly",
-            "monthly": "Monthly",
-        }.get(frequency, "Bi-Weekly")
+        freq_label = pay_frequency_label(frequency)
         self.overview_per_pay_label.set(freq_label)
         self.overview_per_pay.set(money(summary["per_pay"]))
         pay_periods = summary["pay_periods"] or 12
@@ -3630,22 +3884,7 @@ class DebtPayoffApp:
     # ----- Debt management -----
     def _debt_total_now(self, debt):
         """Balance still owed on the payday now in effect, after that day's extra."""
-        stored = parse_amount(debt.get("current"), allow_blank=True) or 0.0
-        schedule = getattr(self, "schedule", None) or []
-        if not schedule:
-            return stored
-        anchor = parse_date(self.settings.get("balance_as_of") or self.settings.get("first_pay_date"))
-        active = current_pay_date(self.settings)
-        if anchor is None or active < anchor:
-            return stored
-        period = next((row for row in schedule if row.get("date") == active.isoformat()), None)
-        if not period:
-            return stored
-        closing = mapping_get(period.get("closings") or {}, debt.get("id"), None)
-        if closing is None:
-            return stored
-        value = parse_amount(closing, minimum=0, allow_blank=True)
-        return stored if value is None else value
+        return shown_balance(debt, getattr(self, "schedule", None), self.settings)
 
     def refresh_debt_tree(self):
         selected_id = None
@@ -3724,9 +3963,7 @@ class DebtPayoffApp:
             return
         self.push_undo()
         assign_payoff_ranks(self.debts, ordered)
-        self.refresh_debt_tree()
-        self.refresh_overview()
-        self.refresh_schedule_tree()
+        self.recalculate()
 
     def move_debt(self, direction):
         sel = self.debt_tree.selection()
@@ -3985,7 +4222,7 @@ class DebtPayoffApp:
     def _sync_settings_form(self):
         self._settings_lock = True
         try:
-            self.freq_var.set(self.settings.get("frequency", "biweekly"))
+            self.freq_var.set(pay_frequency_label(self.settings.get("frequency", "biweekly")))
             self.date_var.set(format_display_date(self.settings.get("first_pay_date", "")))
             if hasattr(self, "anchor_date_var"):
                 self.anchor_date_var.set(format_display_date(self.settings.get("balance_as_of") or self.settings.get("first_pay_date", "")))
@@ -3998,12 +4235,12 @@ class DebtPayoffApp:
                 self.spouse_var.set(format_money_entry(self.settings.get("spouse_salary", 0)))
             if hasattr(self, "spouse_freq_var"):
                 freq = self.settings.get("spouse_income_frequency", "biweekly")
-                self.spouse_freq_var.set(freq if freq in PAY_FREQUENCIES else "biweekly")
+                self.spouse_freq_var.set(pay_frequency_label(freq if pay_frequency_key(freq) in PAY_FREQUENCIES else "biweekly"))
             if hasattr(self, "other_income_var"):
                 self.other_income_var.set(format_money_entry(self.settings.get("other_income", 0)))
             if hasattr(self, "other_freq_var"):
                 freq = self.settings.get("other_income_frequency", "biweekly")
-                self.other_freq_var.set(freq if freq in PAY_FREQUENCIES else "biweekly")
+                self.other_freq_var.set(pay_frequency_label(freq if pay_frequency_key(freq) in PAY_FREQUENCIES else "biweekly"))
             if hasattr(self, "appearance_var"):
                 self.appearance_var.set("Dark" if self.settings.get("appearance") == "dark" else "Light")
         finally:
@@ -4015,8 +4252,8 @@ class DebtPayoffApp:
         if self._block_sample_edit():
             return
         self._format_valid_money_fields()
-        frequency = self.freq_var.get()
-        if frequency not in ("biweekly", "semimonthly", "monthly"):
+        frequency = pay_frequency_key(self.freq_var.get())
+        if frequency not in PAY_FREQUENCIES:
             self.status_var.set("Choose a pay frequency")
             return
         first = parse_iso_date(self.date_var.get())
@@ -4147,7 +4384,7 @@ class DebtPayoffApp:
         current = anchor
         for _ in range(count):
             dates.append(current.isoformat())
-            current = add_period(current, freq)
+            current = add_period(current, freq, anchor)
         migrated = {}
         for key, value in self.extras_by_period.items():
             key_text = str(key)
@@ -4654,6 +4891,7 @@ class DebtPayoffApp:
         if not self.settings.get("balance_as_of"):
             self.settings["balance_as_of"] = self.settings.get("first_pay_date") or datetime.date.today().isoformat()
         self._migrate_extras_to_dates()
+        realign_semimonthly_extras(self.settings, self.extras_by_period)
         self._clip_live_schedule_after_archives()
         start = schedule_start_date(self.settings, self.archives).isoformat()
         if self.settings.get("first_pay_date") != start:
@@ -4666,12 +4904,10 @@ class DebtPayoffApp:
             self.schedule = []
             self.status_var.set("Could not calculate the schedule. Check dates, amounts, and debt entries.")
             self._refresh_snowball()
-            self._mark_views_dirty()
-            self._refresh_visible()
+            self._refresh_all_views()
             return
         self._refresh_snowball()
-        self._mark_views_dirty()
-        self._refresh_visible()
+        self._refresh_all_views()
         self.status_var.set(f"Schedule calculated — {len(self.schedule)} periods")
 
     def _refresh_snowball(self):
@@ -6168,16 +6404,16 @@ class DebtPayoffApp:
         help_text = """Debt Payoff Planner
 
 1. Settings
-Set how often you are paid, the payday your balances belong to, and the extra you can add each payday. Yearly take-home pay is optional. It feeds the income and debt-to-income figures on Overview.
+Set how often you are paid, the payday your balances belong to, and the extra you can add each payday. Semi-monthly paydays stay on the same two calendar days each month. A short month uses its last day when the later day does not exist. Yearly take-home pay is optional. It feeds the income and debt-to-income figures on Overview. Pay Period Average divides each yearly amount by that line's number of paychecks.
 
 2. Debts
-Add each balance, rate, minimum payment, and due day. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, its minimum joins the extra for the debts still open.
+Add each balance, rate, minimum payment, and due day. Type the annual rate as 0.032, 3.2, or 3.2%. Those are the same rate. A number of 1 or higher is a percent, so 1 means 1%. A number below 1, with no percent sign, is the decimal. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, its minimum joins the extra for the debts still open.
 
 3. Pay Schedule
-Each row is one payday. The column titles stay in place while you scroll. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
+Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
 
 4. Overview, Charts, and Interest
-Overview is the snapshot: balances, payoff dates, and debt-to-income. Debt by Debtor labels its payoff date as the date with estimated snowball payments. Charts and Interest compare extra payments in rank order with minimum payments only.
+Overview is the snapshot: balances, payoff dates, and debt-to-income. Remaining on Overview is the same balance as Current Balance on Debts: what is left on the payday now in effect, after that day's minimum, interest, and extra. Debt by Debtor labels its payoff date as the date with estimated snowball payments. Charts and Interest compare extra payments in rank order with minimum payments only. A change on any tab updates these figures immediately.
 
 5. Saving
 File → Save stores the plan and opens it next time. A sample plan is view only. Create your own plan, or use Save As, when you are ready to edit.
@@ -6207,7 +6443,7 @@ class DebtDialog(ctk.CTkToplevel):
             ("full_name", "Full Name", ""),
             ("original", "Original Balance", "0"),
             ("current", "Current Balance", "0"),
-            ("rate", "Annual Rate (e.g. 0.259 or 25.9%)", "0"),
+            ("rate", "Annual Rate (e.g. 3.2, 3.2%, or 0.032)", "0"),
             ("min_payment", "Minimum Payment", "0"),
         ]
         fields_after_type = [
@@ -6224,7 +6460,10 @@ class DebtDialog(ctk.CTkToplevel):
         for key, label, default in fields_before_type:
             top = 16 if row == 0 else 6
             AppLabel(self, text=label).grid(row=row, column=0, sticky="w", padx=(16, 10), pady=(top, 6))
-            val = str(debt.get(key, default)) if debt else default
+            if debt and key == "rate":
+                val = format_rate_entry(debt.get("rate"))
+            else:
+                val = str(debt.get(key, default)) if debt else default
             var = tk.StringVar(value=val)
             entry = AppEntry(self, textvariable=var, width=32)
             place_field(entry, row)
@@ -6292,19 +6531,17 @@ class DebtDialog(ctk.CTkToplevel):
         original = parse_amount(self.vars["original"].get(), minimum=0, maximum=1e12, allow_blank=True)
         current = parse_amount(self.vars["current"].get(), minimum=0, maximum=1e12, allow_blank=True)
         minimum = parse_amount(self.vars["min_payment"].get(), minimum=0, maximum=1e12, allow_blank=True)
-        rate = parse_amount(self.vars["rate"].get(), minimum=0, maximum=1000, allow_blank=True)
+        rate = annual_rate_from_text(self.vars["rate"].get())
         if None in (original, current, minimum, rate):
             messagebox.showerror("Error", "Balances, rate, and minimum must be non-negative numbers.")
             return
-        if rate > 1:
-            rate = rate / 100.0
         if rate > 10:
             messagebox.showerror("Error", "Annual rate is too large.")
             return
         due_raw = self.vars["due_md"].get().strip()
         parsed = parse_month_day(due_raw)
         if due_raw and not parsed:
-            messagebox.showerror("Error", "Next due must be MM-DD, or left blank.")
+            messagebox.showerror("Error", "Next due must be a real day written as MM-DD, or left blank.")
             return
         frequency = next(
             (key for key, label in DUE_FREQUENCY_LABELS.items() if label == self.freq_var.get()),
