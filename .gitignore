@@ -16,6 +16,6 @@ dist-*/
 
 # Older compiled installers. The current setup file is kept so it can be downloaded.
 installer/**/*.exe
-!installer/Version 2.x/DebtPayoffPlannerSetup-2.25.exe
+!installer/Version 2.x/DebtPayoffPlannerSetup-2.26.exe
 packaging/debian/*.deb
-!packaging/debian/debt-payoff-planner_2.25-1_all.deb
+!packaging/debian/debt-payoff-planner_2.26-1_all.deb
