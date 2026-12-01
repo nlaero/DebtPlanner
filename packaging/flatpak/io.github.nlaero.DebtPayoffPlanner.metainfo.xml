@@ -11,6 +11,6 @@
   <launchable type="desktop-id">io.github.nlaero.DebtPayoffPlanner.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="2.24" date="2026-12-01"/>
+    <release version="2.25" date="2026-12-01"/>
   </releases>
 </component>

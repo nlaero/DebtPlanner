@@ -1,6 +1,6 @@
 # Debt Payoff Planner
 
-Desktop planner for payoff dates, extra payments, and interest. Version 2.24.
+Desktop planner for payoff dates, extra payments, and interest. Version 2.25.
 
 Your saved plan stays on your computer. It is not included in this repository.
 
@@ -8,7 +8,7 @@ Your saved plan stays on your computer. It is not included in this repository.
 
 ### Windows
 
-Download and run [DebtPayoffPlannerSetup-2.24.exe](installer/Version%202.x/DebtPayoffPlannerSetup-2.24.exe).
+Download and run [DebtPayoffPlannerSetup-2.25.exe](installer/Version%202.x/DebtPayoffPlannerSetup-2.25.exe).
 
 It installs Debt Payoff Planner for Windows and replaces an older copy of this program. Your last saved plan is kept.
 
@@ -23,7 +23,7 @@ sh packaging/debian/install.sh
 Or, without cloning the whole project:
 
 ```sh
-curl -L -o debt-payoff-planner.deb https://github.com/nlaero/DebtPlanner/raw/main/packaging/debian/debt-payoff-planner_2.24-1_all.deb
+curl -L -o debt-payoff-planner.deb https://github.com/nlaero/DebtPlanner/raw/main/packaging/debian/debt-payoff-planner_2.25-1_all.deb
 sudo apt install ./debt-payoff-planner.deb
 ```
 
@@ -64,7 +64,7 @@ Help → How to Use shows this same short guide inside the program.
 
 1. **Settings.** Set how often you are paid, the payday your balances belong to, and the extra you can add each payday. Semi-monthly paydays stay on the same two calendar days each month. A short month uses its last day when the later day does not exist. Yearly take-home pay is optional. It feeds the income and debt-to-income figures on Overview. Pay Period Average divides each yearly amount by that line's number of paychecks. Other Yearly Income can be added more than once. Choose Spouse, Second Job, Business, or Other, or enter a source name. Overview uses that name on the income line. An amount already saved as Spouse / Secondary or Other Yearly Net Salary is kept as an Other source until you change it.
 2. **Debts.** Add each balance, rate, minimum payment, and due day. Type the annual rate as 0.032, 3.2, or 3.2%. Those are the same rate. A number of 1 or higher is a percent, so 1 means 1%. A number below 1, with no percent sign, is the decimal. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, the debts still open move up in rank. If that debt is still on the Pay Schedule, its column moves to the right, just before Total Debt. Its minimum joins the extra for the debts still open.
-3. **Pay Schedule.** Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
+3. **Pay Schedule.** Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. A mouse wheel or touchpad scrolls the list under the pointer. Period, Pay Date, Additional, and Total Debt are shaded so they stand apart from the debt columns. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
 4. **Overview, Charts, and Interest.** Overview is the snapshot: balances, payoff dates, and debt-to-income. Remaining on Overview is the same balance as Current Balance on Debts: what is left on the payday now in effect, after that day's minimum, interest, and extra. Debt by Debtor, Debt by Type, and Estimated Payoff on Debts are the date with estimated additional payments. Charts and Interest compare additional payments in rank order with minimum payments only. A change on any tab updates these figures immediately.
 5. **Saving.** File → Save stores the plan and opens it next time.
 

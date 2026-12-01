@@ -82,7 +82,7 @@ DEFAULT_SETTINGS = {
 }
 
 APP_NAME = "Debt Payoff Planner"
-APP_VERSION = "2.24"
+APP_VERSION = "2.25"
 # Startup and File → Check for Updates compare this with version.txt on main.
 GITHUB_REPO = "https://github.com/nlaero/DebtPlanner"
 UPDATE_VERSION_URL = "https://raw.githubusercontent.com/nlaero/DebtPlanner/main/version.txt"
@@ -3871,18 +3871,26 @@ class DebtPayoffApp:
         self._rebuild_income_rows(sources)
         self._commit_settings()
 
-    def _wheel_steps(self, delta):
-        """Notches of a mouse wheel. A small high-resolution delta still moves one step."""
+    def _wheel_steps(self, delta, axis="y"):
+        """Turn a wheel or touchpad delta into scroll units. Small deltas add up."""
         try:
             delta = int(delta)
         except (TypeError, ValueError):
             return 0
         if delta == 0:
             return 0
-        steps = int(-delta / 120)
+        if abs(delta) >= 120:
+            steps = int(round(delta / 120.0))
+            if steps == 0:
+                steps = 1 if delta > 0 else -1
+            return -steps if axis == "y" else steps
+        key = "_wheel_remainder_y" if axis == "y" else "_wheel_remainder_x"
+        pending = getattr(self, key, 0) + delta
+        steps = int(pending / 40)
+        setattr(self, key, pending - steps * 40)
         if steps == 0:
-            steps = -1 if delta > 0 else 1
-        return steps
+            return 0
+        return -steps if axis == "y" else steps
 
     def _view_overflows(self, widget, axis):
         try:
@@ -3891,22 +3899,46 @@ class DebtPayoffApp:
             return False
         return (last - first) < 0.999
 
-    def _scroll_under_pointer(self, event):
-        """Scroll the list under the pointer. Shift, or a sideways-only list, moves horizontally."""
-        number = getattr(event, "num", None)
-        shift = bool(getattr(event, "state", 0) & 0x0001)
-        if number == 4:
-            steps = -1
-        elif number == 5:
-            steps = 1
-        elif number in (6, 7):
-            steps = -1 if number == 6 else 1
-            shift = True
-        else:
-            steps = self._wheel_steps(getattr(event, "delta", 0))
+    def _widget_under_pointer(self):
+        """Smallest mapped widget under the cursor, in the same coordinates Tk reports."""
+        try:
+            px = self.root.winfo_pointerx()
+            py = self.root.winfo_pointery()
+        except tk.TclError:
+            return None
+        best = None
+        best_area = None
+
+        def walk(widget):
+            nonlocal best, best_area
+            try:
+                children = widget.winfo_children()
+                mapped = widget.winfo_ismapped()
+                rx, ry = widget.winfo_rootx(), widget.winfo_rooty()
+                rw, rh = widget.winfo_width(), widget.winfo_height()
+            except tk.TclError:
+                return
+            if mapped and rw > 1 and rh > 1 and rx <= px < rx + rw and ry <= py < ry + rh:
+                area = rw * rh
+                if best is None or area < best_area:
+                    best = widget
+                    best_area = area
+            for child in children:
+                walk(child)
+
+        try:
+            walk(self.root)
+        except tk.TclError:
+            return best
+        return best
+
+    def _scroll_pointer(self, steps, horizontal):
+        """Scroll the list under the pointer. horizontal moves a sideways list."""
         if steps == 0:
-            return
-        widget = getattr(event, "widget", None)
+            return False
+        widget = self._widget_under_pointer()
+        if widget is None:
+            return False
         schedule_parts = {
             getattr(self, "sched_canvas", None),
             getattr(self, "sched_inner", None),
@@ -3919,27 +3951,108 @@ class DebtPayoffApp:
         }
         while widget is not None:
             if widget in schedule_parts and None not in schedule_parts:
-                if shift:
+                if horizontal:
                     self.sched_canvas.xview_scroll(steps, "units")
                 else:
                     self._scroll_schedule_y("scroll", steps, "units")
-                return "break"
+                return True
             if widget in archive_parts and None not in archive_parts:
-                if shift:
+                if horizontal:
                     self.archive_canvas.xview_scroll(steps, "units")
                 else:
                     self._archive_yview("scroll", steps, "units")
-                return "break"
-            if shift and self._view_overflows(widget, "x"):
+                return True
+            if horizontal and self._view_overflows(widget, "x"):
                 widget.xview_scroll(steps, "units")
-                return "break"
-            if not shift and self._view_overflows(widget, "y"):
+                return True
+            if not horizontal and self._view_overflows(widget, "y"):
                 widget.yview_scroll(steps, "units")
-                return "break"
-            if not shift and self._view_overflows(widget, "x"):
+                return True
+            if not horizontal and self._view_overflows(widget, "x"):
                 widget.xview_scroll(steps, "units")
-                return "break"
+                return True
             widget = getattr(widget, "master", None)
+        return False
+
+    def _scroll_under_pointer(self, event):
+        """Mouse wheel or a touchpad message Tk turned into one. Scroll the list under the pointer."""
+        number = getattr(event, "num", None)
+        horizontal = bool(getattr(event, "state", 0) & 0x0001)
+        if number == 4:
+            steps = -1
+        elif number == 5:
+            steps = 1
+        elif number in (6, 7):
+            steps = -1 if number == 6 else 1
+            horizontal = True
+        else:
+            steps = self._wheel_steps(getattr(event, "delta", 0), "x" if horizontal else "y")
+        if self._scroll_pointer(steps, horizontal):
+            return "break"
+
+    def _install_touch_scroll(self):
+        """Read Windows touchpad wheel messages on the Tk thread. A hook crashes because the GIL is released."""
+        if getattr(self, "_touch_scroll_after", None) or not sys.platform.startswith("win"):
+            return
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        class MSG(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM),
+                ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD),
+                ("pt", wintypes.POINT),
+            ]
+
+        self._touch_msg = MSG
+        self._touch_user32 = user32
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        self._poll_touch_scroll()
+
+    def _poll_touch_scroll(self):
+        self._touch_scroll_after = None
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._drain_touch_messages()
+        try:
+            self._touch_scroll_after = self.root.after(16, self._poll_touch_scroll)
+        except tk.TclError:
+            self._touch_scroll_after = None
+
+    def _drain_touch_messages(self):
+        import ctypes
+        user32 = getattr(self, "_touch_user32", None)
+        message_type = getattr(self, "_touch_msg", None)
+        if user32 is None or message_type is None:
+            return
+        msg = message_type()
+        # Vertical wheel, horizontal wheel, and the pointer-wheel messages a touchpad sends.
+        for message, horizontal in ((0x020A, False), (0x020E, True), (0x024E, False), (0x024F, True)):
+            while user32.PeekMessageW(ctypes.byref(msg), None, message, message, 0x0001):
+                delta = ctypes.c_short((int(msg.wParam) >> 16) & 0xFFFF).value
+                steps = self._wheel_steps(delta, "x" if horizontal else "y")
+                if steps:
+                    self._scroll_pointer(steps, horizontal)
+
+    def _remove_touch_scroll(self):
+        after_id = getattr(self, "_touch_scroll_after", None)
+        self._touch_scroll_after = None
+        if not after_id:
+            return
+        try:
+            self.root.after_cancel(after_id)
+        except tk.TclError:
+            pass
 
     def _build_schedule_tab(self, parent):
         # Frozen Period/Pay Date plus a separately scrolling money grid
@@ -4002,6 +4115,7 @@ class DebtPayoffApp:
         if not getattr(self, "_wheel_bound", False):
             for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Button-6>", "<Button-7>"):
                 self.root.bind_all(sequence, self._scroll_under_pointer)
+            self._install_touch_scroll()
             self._wheel_bound = True
 
         btn_frame = AppFrame(parent)
@@ -5491,7 +5605,7 @@ class DebtPayoffApp:
         ]
         if show_year:
             columns.append({"key": "year", "title": "Year", "frozen": False, "header_anchor": "center", "anchor": "center"})
-        columns.append({"key": "extra", "title": "Total Extra", "frozen": False, "header_anchor": "e", "anchor": "e"})
+        columns.append({"key": "extra", "title": "Additional", "frozen": False, "header_anchor": "e", "anchor": "e"})
         if not total_debt_last:
             columns.append({"key": "total", "title": "Total Debt", "frozen": False, "header_anchor": "e", "anchor": "e"})
         for debt in ordered_debts:
@@ -5550,6 +5664,7 @@ class DebtPayoffApp:
             is_current = highlight_current and period.get("index") == active_idx
             row_bg = COLORS["current_row"] if is_current else (row_surface if row_number % 2 == 0 else COLORS["alt_row"])
             outline = (COLORS.get("current_outline") or None) if is_current else None
+            marker_bg = self._schedule_marker_bg(row_bg)
             period_index = period.get("index")
 
             def pack(text, bg, fg, anchor, font_obj, font_spec, callback):
@@ -5564,10 +5679,15 @@ class DebtPayoffApp:
                     "outline": outline,
                 }
 
+            def column_bg(spec):
+                if spec.get("key") in ("period", "date", "extra", "total"):
+                    return marker_bg
+                return row_bg
+
             if frozen_cols:
                 frozen_rows.append([
                     pack(
-                        plain_value(spec, period), row_bg, COLORS["text"], spec["anchor"],
+                        plain_value(spec, period), column_bg(spec), COLORS["text"], spec["anchor"],
                         body_font, body_spec, open_extras(period_index),
                     )
                     for spec in frozen_cols
@@ -5598,7 +5718,7 @@ class DebtPayoffApp:
                         if applied is not None and applied > 0.004:
                             cell_fg = COLORS["extra_text"]
                     body_row.append(pack(
-                        plain_value(spec, period), row_bg, cell_fg, spec["anchor"],
+                        plain_value(spec, period), column_bg(spec), cell_fg, spec["anchor"],
                         body_font, body_spec, open_extras(period_index),
                     ))
             body_rows.append(body_row)
@@ -5606,6 +5726,11 @@ class DebtPayoffApp:
         if frozen_canvas is not None:
             self._paint_period_canvas(frozen_canvas, frozen_cols, frozen_rows)
         self._paint_period_canvas(body_canvas, body_cols, body_rows)
+
+    def _schedule_marker_bg(self, base):
+        """Shade Period, Pay Date, Additional, and Total Debt so they stand apart from the debts."""
+        target = "#c5d4e4" if self.settings.get("appearance") != "dark" else "#334155"
+        return chart_mix_toward(base, target, 0.5)
 
     def _period_metrics(self):
         scale = self._ui_scale()
@@ -5763,6 +5888,11 @@ class DebtPayoffApp:
         text_y = top + (header_h - bar) / 2
         for spec in model["headers"]:
             width = spec["width"]
+            if spec.get("marker") and model.get("header_marker"):
+                canvas.create_rectangle(
+                    left, top, left + width, top + header_h - bar,
+                    fill=model["header_marker"], outline="", tags=("period", "period-header"),
+                )
             text_x, text_anchor = self._text_anchor_x(left, width, pad_x, spec["anchor"])
             canvas.create_text(
                 text_x, text_y, text=spec["title"], anchor=text_anchor,
@@ -5846,10 +5976,16 @@ class DebtPayoffApp:
             "pad_x": pad_x,
             "grid": grid,
             "headers": [
-                {"title": spec["title"], "anchor": spec.get("header_anchor", "w"), "width": width}
+                {
+                    "title": spec["title"],
+                    "anchor": spec.get("header_anchor", "w"),
+                    "width": width,
+                    "marker": spec.get("key") in ("period", "date", "extra", "total"),
+                }
                 for width, spec in zip(widths, columns)
             ],
             "header_bg": header_bg,
+            "header_marker": self._schedule_marker_bg(header_bg),
             "header_fg": COLORS["header_fg"],
             "header_font": metrics["header_spec"],
             "bar": metrics["bar"],
@@ -6619,6 +6755,7 @@ class DebtPayoffApp:
                 return
             if answer and not self.save_file():
                 return
+        self._remove_touch_scroll()
         self.root.destroy()
 
     def save_file(self):
@@ -6671,7 +6808,7 @@ class DebtPayoffApp:
 
         # Headers
         shown_debts = self._schedule_column_debts()
-        headers = ["Period", "Date", "Year", "Total Extra", "Total Debt"] + [d["short_name"] for d in shown_debts]
+        headers = ["Period", "Date", "Year", "Additional", "Total Debt"] + [d["short_name"] for d in shown_debts]
         for col, h in enumerate(headers, 1):
             cell = ws.cell(1, col, h)
             cell.font = Font(bold=True, color="FFFFFF")
@@ -6773,7 +6910,7 @@ Set how often you are paid, the payday your balances belong to, and the extra yo
 Add each balance, rate, minimum payment, and due day. Type the annual rate as 0.032, 3.2, or 3.2%. Those are the same rate. A number of 1 or higher is a percent, so 1 means 1%. A number below 1, with no percent sign, is the decimal. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, the debts still open move up in rank. If that debt is still on the Pay Schedule, its column moves to the right, just before Total Debt. Its minimum joins the extra for the debts still open.
 
 3. Pay Schedule
-Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
+Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. A mouse wheel or touchpad scrolls the list under the pointer. Period, Pay Date, Additional, and Total Debt are shaded so they stand apart from the debt columns. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
 
 4. Overview, Charts, and Interest
 Overview is the snapshot: balances, payoff dates, and debt-to-income. Remaining on Overview is the same balance as Current Balance on Debts: what is left on the payday now in effect, after that day's minimum, interest, and extra. Debt by Debtor, Debt by Type, and Estimated Payoff on Debts are the date with estimated additional payments. Charts and Interest compare additional payments in rank order with minimum payments only. A change on any tab updates these figures immediately.
