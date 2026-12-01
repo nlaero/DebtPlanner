@@ -3899,13 +3899,48 @@ class DebtPayoffApp:
             return False
         return (last - first) < 0.999
 
-    def _widget_under_pointer(self):
-        """Smallest mapped widget under the cursor, in the same coordinates Tk reports."""
+    def _pointer_position(self, event=None):
+        """Screen point of the cursor, in the same coordinates Tk uses for hit testing."""
         try:
-            px = self.root.winfo_pointerx()
-            py = self.root.winfo_pointery()
+            return self.root.winfo_pointerx(), self.root.winfo_pointery()
         except tk.TclError:
+            pass
+        if event is None:
             return None
+        x = getattr(event, "x_root", None)
+        y = getattr(event, "y_root", None)
+        if x is None or y is None:
+            return None
+        try:
+            return int(x), int(y)
+        except (TypeError, ValueError):
+            return None
+
+    def _widget_under_pointer(self, event=None):
+        """Widget the pointer is actually over. The topmost one wins.
+
+        A smaller widget stacked behind the list still contains the point, so
+        choosing the smallest rectangle scrolls that hidden widget instead of
+        the Pay Schedule. winfo_containing follows stacking order.
+        """
+        point = self._pointer_position(event)
+        if point is not None:
+            try:
+                widget = self.root.winfo_containing(*point)
+            except tk.TclError:
+                widget = None
+            if widget:
+                return widget
+            smallest = self._smallest_mapped_widget(point)
+            if smallest is not None:
+                return smallest
+        if event is not None:
+            return getattr(event, "widget", None)
+        return None
+
+    def _smallest_mapped_widget(self, point):
+        """Fallback when winfo_containing finds nothing at this screen point."""
+        px, py = point
         best = None
         best_area = None
 
@@ -3932,11 +3967,11 @@ class DebtPayoffApp:
             return best
         return best
 
-    def _scroll_pointer(self, steps, horizontal):
+    def _scroll_pointer(self, steps, horizontal, event=None):
         """Scroll the list under the pointer. horizontal moves a sideways list."""
         if steps == 0:
             return False
-        widget = self._widget_under_pointer()
+        widget = self._widget_under_pointer(event)
         if widget is None:
             return False
         schedule_parts = {
@@ -3987,7 +4022,7 @@ class DebtPayoffApp:
             horizontal = True
         else:
             steps = self._wheel_steps(getattr(event, "delta", 0), "x" if horizontal else "y")
-        if self._scroll_pointer(steps, horizontal):
+        if self._scroll_pointer(steps, horizontal, event):
             return "break"
 
     def _install_touch_scroll(self):
@@ -4036,8 +4071,10 @@ class DebtPayoffApp:
         if user32 is None or message_type is None:
             return
         msg = message_type()
-        # Vertical wheel, horizontal wheel, and the pointer-wheel messages a touchpad sends.
-        for message, horizontal in ((0x020A, False), (0x020E, True), (0x024E, False), (0x024F, True)):
+        # Precision-touchpad pointer wheels. Tk already turns WM_MOUSEWHEEL
+        # (0x020A) and WM_MOUSEHWHEEL (0x020E) into <MouseWheel>, so removing
+        # those drops the event when the list under the pointer is not found.
+        for message, horizontal in ((0x024E, False), (0x024F, True)):
             while user32.PeekMessageW(ctypes.byref(msg), None, message, message, 0x0001):
                 delta = ctypes.c_short((int(msg.wParam) >> 16) & 0xFFFF).value
                 steps = self._wheel_steps(delta, "x" if horizontal else "y")
@@ -4053,6 +4090,17 @@ class DebtPayoffApp:
             self.root.after_cancel(after_id)
         except tk.TclError:
             pass
+
+    def _bind_wheel_scroll(self, widget, everywhere=False):
+        """Listen for a mouse wheel or touchpad. Skip names this Tk does not know."""
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Button-6>", "<Button-7>"):
+            try:
+                if everywhere:
+                    widget.bind_all(sequence, self._scroll_under_pointer, add="+")
+                else:
+                    widget.bind(sequence, self._scroll_under_pointer, add="+")
+            except tk.TclError:
+                continue
 
     def _build_schedule_tab(self, parent):
         # Frozen Period/Pay Date plus a separately scrolling money grid
@@ -4112,9 +4160,13 @@ class DebtPayoffApp:
         self._fit_schedule_panes = _fit_schedule_panes
 
         self._scroll_schedule_y = _sched_yview
+        self._bind_wheel_scroll(self.sched_canvas)
+        self._bind_wheel_scroll(self.sched_frozen_canvas)
         if not getattr(self, "_wheel_bound", False):
-            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Button-6>", "<Button-7>"):
-                self.root.bind_all(sequence, self._scroll_under_pointer)
+            # <Button-6> and <Button-7> are horizontal tilt on Tk 8.7. Tk 8.6
+            # rejects them, and that error used to abort the window before the
+            # real wheel bindings were kept.
+            self._bind_wheel_scroll(self.root, everywhere=True)
             self._install_touch_scroll()
             self._wheel_bound = True
 
