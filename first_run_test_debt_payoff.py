@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-FIRST_RUN_TEST_VERSION = "2.23"
+FIRST_RUN_TEST_VERSION = "2.24"
 # Snapshot of debt_payoff_app.py for first-install testing.
 # Every launch clears a private data folder and starts like a new installation.
 # Edit debt_payoff_app.py for program changes. This file is replaced when a new
@@ -7,7 +7,7 @@ FIRST_RUN_TEST_VERSION = "2.23"
 """
 Debt Payoff Planner - Desktop App
 CustomTkinter application for bi-weekly / semi-monthly / monthly debt payoff planning
-with snowball extras, year archiving, and Excel export.
+with additional payments, year archiving, and Excel export.
 Styled with professional colors matching the original Excel layout.
 """
 
@@ -80,13 +80,14 @@ DEFAULT_SETTINGS = {
     "other_income": 0.0,
     "spouse_income_frequency": "biweekly",
     "other_income_frequency": "biweekly",
+    "other_incomes": [],
     "income_entered_as_yearly": True,
     "appearance": "dark",
     "semimonthly_calendar": False,
 }
 
 APP_NAME = "Debt Payoff Planner"
-APP_VERSION = "2.23"
+APP_VERSION = "2.24"
 # Startup and File → Check for Updates compare this with version.txt on main.
 GITHUB_REPO = "https://github.com/nlaero/DebtPlanner"
 UPDATE_VERSION_URL = "https://raw.githubusercontent.com/nlaero/DebtPlanner/main/version.txt"
@@ -736,6 +737,10 @@ def normalize_archives(raw):
     return out
 
 
+INCOME_SOURCE_CHOICES = ("Spouse", "Second Job", "Business", "Other")
+INCOME_SOURCE_CUSTOM = "Enter source..."
+MAX_INCOME_SOURCES = 20
+
 PAY_FREQUENCIES = ("biweekly", "semimonthly", "monthly")
 PAY_FREQUENCY_LABELS = {
     "biweekly": "Bi-weekly",
@@ -765,7 +770,7 @@ def periods_per_year(frequency):
 
 
 def income_frequency_key(value):
-    text = str(value or "").strip().lower().replace(" ", "").replace("-", "")
+    text = str(value or "").strip().lower().replace(" ", "").replace("-", "").replace("_", "")
     aliases = {
         "biweekly": "biweekly",
         "semimonthly": "semimonthly",
@@ -823,6 +828,81 @@ def _normalize_income_line(settings, amount_key, freq_key, already_yearly):
     else:
         settings[amount_key] = amount * 12.0
         settings[freq_key] = "monthly"
+
+
+def income_source_label(source):
+    """Name shown for one Other Yearly Income line."""
+    kind = str((source or {}).get("source") or "").strip()
+    if kind == INCOME_SOURCE_CUSTOM:
+        custom = str((source or {}).get("custom") or "").strip()
+        return custom or "Other"
+    if kind in INCOME_SOURCE_CHOICES:
+        return kind
+    return "Other"
+
+
+def _sanitize_one_income_source(item, already_yearly, plan_frequency):
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("source") or "").strip()
+    if kind not in INCOME_SOURCE_CHOICES and kind != INCOME_SOURCE_CUSTOM:
+        kind = "Other"
+    custom = " ".join(str(item.get("custom") or "").split())[:40]
+    if kind != INCOME_SOURCE_CUSTOM:
+        custom = ""
+    holder = {
+        "frequency": plan_frequency if plan_frequency in PAY_FREQUENCIES else "biweekly",
+        "amount": item.get("amount"),
+        "line_frequency": item.get("frequency"),
+    }
+    _normalize_income_line(holder, "amount", "line_frequency", already_yearly)
+    frequency = holder.get("line_frequency")
+    if frequency not in PAY_FREQUENCIES:
+        frequency = "biweekly"
+    return {
+        "source": kind,
+        "custom": custom,
+        "amount": holder["amount"],
+        "frequency": frequency,
+    }
+
+
+def sanitize_other_incomes(raw, already_yearly, plan_frequency):
+    cleaned = []
+    for item in raw if isinstance(raw, list) else []:
+        source = _sanitize_one_income_source(item, already_yearly, plan_frequency)
+        if source is None:
+            continue
+        cleaned.append(source)
+        if len(cleaned) >= MAX_INCOME_SOURCES:
+            break
+    return cleaned
+
+
+def legacy_other_incomes(settings):
+    """Turn the old spouse and other salary fields into Other Yearly Income lines.
+
+    Spouse / Secondary becomes a source named Other until the user changes it.
+    A saved Other Yearly Net Salary is kept the same way so that amount is not dropped.
+    """
+    sources = []
+    for amount_key, freq_key in (
+        ("spouse_salary", "spouse_income_frequency"),
+        ("other_income", "other_income_frequency"),
+    ):
+        amount = parse_amount(settings.get(amount_key), minimum=0, allow_blank=True) or 0.0
+        if amount <= 0.004:
+            continue
+        frequency = settings.get(freq_key)
+        if frequency not in PAY_FREQUENCIES:
+            frequency = "biweekly"
+        sources.append({
+            "source": "Other",
+            "custom": "",
+            "amount": amount,
+            "frequency": frequency,
+        })
+    return sources
 
 def semimonthly_days(anchor_day):
     """Two calendar days for a semi-monthly cadence, taken from one payday.
@@ -1060,6 +1140,16 @@ def sanitize_settings(raw):
     already_yearly = _income_already_yearly(raw)
     _normalize_income_line(settings, "spouse_salary", "spouse_income_frequency", already_yearly)
     _normalize_income_line(settings, "other_income", "other_income_frequency", already_yearly)
+    if isinstance(raw, dict) and "other_incomes" in raw:
+        settings["other_incomes"] = sanitize_other_incomes(
+            raw.get("other_incomes"), already_yearly, settings["frequency"],
+        )
+    else:
+        settings["other_incomes"] = legacy_other_incomes(settings)
+    settings["spouse_salary"] = 0.0
+    settings["other_income"] = 0.0
+    settings["spouse_income_frequency"] = "biweekly"
+    settings["other_income_frequency"] = "biweekly"
     settings["income_entered_as_yearly"] = True
     settings["appearance"] = "light" if raw.get("appearance") == "light" else "dark"
     settings["semimonthly_calendar"] = bool(raw.get("semimonthly_calendar"))
@@ -1336,6 +1426,7 @@ def schedule_start_date(settings, archives=None):
 
 
 DEBT_TYPES = ("Auto", "Personal", "Mortgage", "Credit", "Payment Plan")
+PAYOFF_ADDITIONAL_NOTE = "Payoff Date with Estimated Additional Payments"
 OVERVIEW_TYPES = DEBT_TYPES + ("Unspecified",)
 DUE_FREQUENCIES = ("weekly", "biweekly", "semimonthly", "monthly")
 DUE_FREQUENCY_LABELS = {
@@ -1448,14 +1539,28 @@ def retire_paid_off_debts(debts):
         debt["schedule_hidden"] = True
 
 
-def assign_payoff_ranks(debts, ordered=None):
-    """Give unpaid debts unique ranks 1..n. Paid-off debts are unranked at the bottom."""
+def assign_payoff_ranks(debts, ordered=None, still_open=None):
+    """Give debts that still have a balance unique ranks 1..n.
+
+    still_open, when given, is the balance on the payday now in effect.
+    A debt that payment has already brought under $0.50 loses its rank, and
+    the debts still open move up. It stays on the Pay Schedule until its
+    stored balance is archived.
+    """
     retire_paid_off_debts(debts)
+
+    def is_ranked(debt):
+        if not _is_active_debt(debt):
+            return False
+        if still_open is not None and not still_open(debt):
+            return False
+        return True
+
     if ordered is None:
-        ordered = [debt for debt in debts if _is_active_debt(debt)]
+        ordered = [debt for debt in debts if is_ranked(debt)]
         ordered.sort(key=_payoff_rank_key)
     else:
-        ordered = [debt for debt in ordered if _is_active_debt(debt)]
+        ordered = [debt for debt in ordered if is_ranked(debt)]
     seen = set()
     compact = []
     for debt in ordered:
@@ -1465,9 +1570,12 @@ def assign_payoff_ranks(debts, ordered=None):
         seen.add(marker)
         compact.append(debt)
     for debt in debts:
-        if _is_active_debt(debt) and id(debt) not in seen:
+        if is_ranked(debt) and id(debt) not in seen:
             compact.append(debt)
             seen.add(id(debt))
+    for debt in debts:
+        if _is_active_debt(debt) and not is_ranked(debt):
+            debt.pop("payoff_rank", None)
     for index, debt in enumerate(compact, 1):
         debt["payoff_rank"] = index
     return compact
@@ -1511,7 +1619,7 @@ def _logged_extra_amounts(extras_by_period, pay_text, debt_ids):
 
 
 def debt_free_dates_by_type(debts, settings, today=None, extras_by_period=None):
-    """Snowball dates for each debt, then rolled up by debt type.
+    """Additional-payment dates for each debt, then rolled up by debt type.
 
     Balances start at Balances As Of. Minimums are paid every payday.
     On a payday that has arrived, extra is whatever was logged on the Pay
@@ -1764,9 +1872,9 @@ def chart_value_ticks(y_max, plot_height, min_px):
 
 
 def simulate_payoff(debts, settings, today=None, extras_by_period=None, minimum_only=False):
-    """Interest and balances for minimums only, or for the payoff-order snowball.
+    """Interest and balances for minimums only, or for additional payments in payoff order.
 
-    The snowball path follows the same payments as the estimated payoff dates.
+    The additional-payment path follows the same payments as the estimated payoff dates.
     """
     today = today or datetime.date.today()
     extras_by_period = extras_by_period or {}
@@ -1983,15 +2091,25 @@ def overview_summary(debts, settings, extras_by_period=None, schedule=None):
     """
     pay_frequency = settings.get("frequency", "biweekly")
     salary = parse_amount(settings.get("yearly_net_salary"), minimum=0, allow_blank=True) or 0.0
-    spouse_freq = settings.get("spouse_income_frequency", "biweekly")
-    other_freq = settings.get("other_income_frequency", "biweekly")
-    spouse = parse_amount(settings.get("spouse_salary"), minimum=0, allow_blank=True) or 0.0
-    other = parse_amount(settings.get("other_income"), minimum=0, allow_blank=True) or 0.0
     pay_periods = periods_per_year(pay_frequency) or 12
     salary_pay = salary / pay_periods
-    spouse_pay = period_amount_for_income(spouse, spouse_freq)
-    other_pay = period_amount_for_income(other, other_freq)
-    yearly_total = salary + spouse + other
+    income_lines = []
+    extra_yearly = 0.0
+    extra_pay = 0.0
+    for source in settings.get("other_incomes") or []:
+        if not isinstance(source, dict):
+            continue
+        amount = parse_amount(source.get("amount"), minimum=0, allow_blank=True) or 0.0
+        pay = period_amount_for_income(amount, source.get("frequency"))
+        income_lines.append({
+            "label": income_source_label(source),
+            "yearly": amount,
+            "pay": pay,
+            "monthly": amount / 12.0,
+        })
+        extra_yearly += amount
+        extra_pay += pay
+    yearly_total = salary + extra_yearly
     monthly_income = yearly_total / 12.0
     by_type = {name: {"remaining": 0.0, "annual_min": 0.0} for name in OVERVIEW_TYPES}
     has_mortgage = False
@@ -2037,7 +2155,7 @@ def overview_summary(debts, settings, extras_by_period=None, schedule=None):
     annual_total = sum(row["annual_min"] for row in by_type.values())
     monthly_min = annual_total / 12.0
     per_pay = annual_total / pay_periods if pay_periods else 0.0
-    pay_income = salary_pay + spouse_pay + other_pay
+    pay_income = salary_pay + extra_pay
     if monthly_income <= 0:
         front_dti = "—"
         back_dti = "—"
@@ -2049,15 +2167,10 @@ def overview_summary(debts, settings, extras_by_period=None, schedule=None):
             front_dti = "N/A"
     return {
         "salary_yearly": salary,
-        "spouse_yearly": spouse,
-        "other_yearly": other,
         "salary_pay": salary_pay,
-        "spouse_pay": spouse_pay,
-        "other_pay": other_pay,
+        "income_lines": income_lines,
         "pay_income": pay_income,
         "salary_monthly": salary / 12.0,
-        "spouse_monthly": spouse / 12.0,
-        "other_monthly": other / 12.0,
         "yearly_income": yearly_total,
         "monthly_income": monthly_income,
         "by_type": by_type,
@@ -2071,6 +2184,21 @@ def overview_summary(debts, settings, extras_by_period=None, schedule=None):
         "has_mortgage": has_mortgage,
         "debt_free_overall": _latest([debt for debt, _remaining in open_debts]),
     }
+
+
+def overview_type_order(entries):
+    """Earliest payoff date first. Paid-off types, including types with no balance, stay at the bottom."""
+    def key(pair):
+        index, entry = pair
+        date = str(entry.get("debt_free") or "✓")
+        remaining = parse_amount(entry.get("remaining"), allow_blank=True) or 0.0
+        if remaining < 0.5 or date in ("✓", ""):
+            return (2, index)
+        if date == "Never":
+            return (1, index)
+        return (0, date, index)
+
+    return [entry for _index, entry in sorted(enumerate(entries), key=key)]
 
 
 def month_length(year, month):
@@ -2958,7 +3086,10 @@ class DebtPayoffApp:
             if role == "clear":
                 pass
             elif role == "page":
-                widget.configure(fg_color=COLORS["bg"])
+                if isinstance(widget, tk.Canvas):
+                    widget.configure(bg=COLORS["bg"], highlightthickness=0)
+                else:
+                    widget.configure(fg_color=COLORS["bg"])
             elif role == "card":
                 widget.configure(fg_color=COLORS["surface"], border_color=COLORS["border"])
             elif role == "section_band":
@@ -3102,6 +3233,8 @@ class DebtPayoffApp:
 
     def _refresh_all_views(self):
         """Repaint every page from the latest calculation, not only the open tab."""
+        if getattr(self, "debts", None):
+            assign_payoff_ranks(self.debts, still_open=self._rank_still_open)
         self.refresh_schedule_tree()
         self.refresh_debt_tree()
         self.refresh_overview()
@@ -3460,6 +3593,9 @@ class DebtPayoffApp:
         label.bind("<ButtonRelease-1>", self._on_debt_drag_release, add="+")
 
     def _build_debts_tab(self, parent):
+        AppLabel(
+            parent, text=PAYOFF_ADDITIONAL_NOTE, style="OverviewCaption.TLabel", anchor="w",
+        ).pack(fill="x", padx=16, pady=(10, 0))
         sheet_host = AppFrame(parent)
         sheet_host.pack(fill="both", expand=True, padx=8, pady=8)
         self.debt_tree = self._pack_sheet(sheet_host)
@@ -3478,7 +3614,29 @@ class DebtPayoffApp:
         self.refresh_debt_tree()
 
     def _build_settings_tab(self, parent):
-        bar = AppFrame(parent)
+        shell = AppFrame(parent)
+        shell.pack(fill="both", expand=True)
+        canvas = tk.Canvas(shell, highlightthickness=0, bd=0, bg=COLORS["bg"])
+        canvas._role = "page"
+        scroll = AppScroll(shell, command=canvas.yview)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        inner = AppFrame(canvas)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def _fit_settings(_event=None):
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+                canvas.itemconfigure(window, width=max(canvas.winfo_width(), 1))
+            except tk.TclError:
+                return
+
+        tk.Misc.bind(inner, "<Configure>", _fit_settings, add="+")
+        canvas.bind("<Configure>", _fit_settings)
+        self._settings_canvas = canvas
+
+        bar = AppFrame(inner)
         bar.pack(fill="x", padx=20, pady=(16, 0))
         AppLabel(bar, text="Appearance", style="Header.TLabel").pack(side="left")
         self.appearance_var = tk.StringVar(value="Dark" if self.settings.get("appearance") == "dark" else "Light")
@@ -3489,7 +3647,7 @@ class DebtPayoffApp:
         appearance.bind("<<ComboboxSelected>>", self._on_appearance)
         self.settings_appearance = appearance
 
-        frm = AppFrame(parent, padding=20)
+        frm = AppFrame(inner, padding=20)
         frm.pack(fill="both", expand=True)
 
         self._settings_label(frm, 0, "First Pay Date (MM-DD-YYYY):")
@@ -3544,51 +3702,249 @@ class DebtPayoffApp:
         freq_combo.bind("<<ComboboxSelected>>", self._commit_settings)
         self.settings_freq = freq_combo
 
-        self._settings_label(frm, 5, "Spouse / Secondary Yearly Net Income:")
-        spouse_row = AppFrame(frm)
-        spouse_row.grid(row=5, column=1, sticky="w", pady=6)
-        self.spouse_var = tk.StringVar(value=format_money_entry(self.settings.get("spouse_salary", 0)))
-        spouse_entry = AppEntry(spouse_row, textvariable=self.spouse_var, width=18)
-        spouse_entry.pack(side="left")
-        spouse_entry.bind("<FocusOut>", self._commit_settings)
-        spouse_entry.bind("<Return>", self._commit_settings)
-        self.settings_spouse = spouse_entry
-        AppLabel(spouse_row, text="Pay Frequency").pack(side="left", padx=(12, 0))
-        spouse_freq_value = self.settings.get("spouse_income_frequency", "biweekly")
-        if pay_frequency_key(spouse_freq_value) not in PAY_FREQUENCIES:
-            spouse_freq_value = "biweekly"
-        self.spouse_freq_var = tk.StringVar(value=pay_frequency_label(spouse_freq_value))
-        spouse_freq = AppCombo(
-            spouse_row, textvariable=self.spouse_freq_var,
-            values=[PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES],
-            state="readonly", width=14,
+        AppLabel(frm, text="Other Yearly Income:", style="Header.TLabel").grid(
+            row=5, column=0, sticky="nw", pady=6, padx=(0, 16),
         )
-        spouse_freq.pack(side="left", padx=(8, 0))
-        spouse_freq.bind("<<ComboboxSelected>>", self._commit_settings)
-        self.settings_spouse_freq = spouse_freq
+        self.other_income_host = AppFrame(frm)
+        self.other_income_host.grid(row=5, column=1, sticky="w", pady=6)
+        self._income_rows = []
+        self._rebuild_income_rows(self.settings.get("other_incomes") or [])
 
-        self._settings_label(frm, 6, "Other Yearly Net Salary:")
-        other_row = AppFrame(frm)
-        other_row.grid(row=6, column=1, sticky="w", pady=6)
-        self.other_income_var = tk.StringVar(value=format_money_entry(self.settings.get("other_income", 0)))
-        other_entry = AppEntry(other_row, textvariable=self.other_income_var, width=18)
-        other_entry.pack(side="left")
-        other_entry.bind("<FocusOut>", self._commit_settings)
-        other_entry.bind("<Return>", self._commit_settings)
-        self.settings_other = other_entry
-        AppLabel(other_row, text="Pay Frequency").pack(side="left", padx=(12, 0))
-        other_freq_value = self.settings.get("other_income_frequency", "biweekly")
-        if pay_frequency_key(other_freq_value) not in PAY_FREQUENCIES:
-            other_freq_value = "biweekly"
-        self.other_freq_var = tk.StringVar(value=pay_frequency_label(other_freq_value))
-        other_freq = AppCombo(
-            other_row, textvariable=self.other_freq_var,
-            values=[PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES],
+    def _income_frequency_values(self):
+        return [PAY_FREQUENCY_LABELS[key] for key in PAY_FREQUENCIES]
+
+    def _make_income_row(self, index, source):
+        row = AppFrame(self.other_income_host)
+        row.pack(anchor="w", pady=3)
+        kind = source.get("source") if source.get("source") in (*INCOME_SOURCE_CHOICES, INCOME_SOURCE_CUSTOM) else "Other"
+        source_var = tk.StringVar(value=kind)
+        source_combo = AppCombo(
+            row, textvariable=source_var,
+            values=(*INCOME_SOURCE_CHOICES, INCOME_SOURCE_CUSTOM),
+            state="readonly", width=16,
+        )
+        source_combo.grid(row=0, column=0, sticky="w")
+        custom_var = tk.StringVar(value=source.get("custom") or "")
+        custom_entry = AppEntry(row, textvariable=custom_var, width=16)
+        custom_entry.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        remove = AppButton(row, text="Remove", style="secondary", command=lambda index=index: self._remove_income_source(index))
+        remove.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        amount_var = tk.StringVar(value=format_money_entry(source.get("amount", 0)))
+        amount_entry = AppEntry(row, textvariable=amount_var, width=14)
+        amount_entry.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        AppLabel(row, text="Pay Frequency").grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
+        frequency = source.get("frequency")
+        if pay_frequency_key(frequency) not in PAY_FREQUENCIES:
+            frequency = "biweekly"
+        freq_var = tk.StringVar(value=pay_frequency_label(frequency))
+        freq_combo = AppCombo(
+            row, textvariable=freq_var, values=self._income_frequency_values(),
             state="readonly", width=14,
         )
-        other_freq.pack(side="left", padx=(8, 0))
-        other_freq.bind("<<ComboboxSelected>>", self._commit_settings)
-        self.settings_other_freq = other_freq
+        freq_combo.grid(row=1, column=2, sticky="w", padx=(8, 0), pady=(4, 0))
+        built = {
+            "source_var": source_var,
+            "source": source_combo,
+            "custom_var": custom_var,
+            "custom": custom_entry,
+            "amount_var": amount_var,
+            "amount": amount_entry,
+            "freq_var": freq_var,
+            "freq": freq_combo,
+            "remove": remove,
+        }
+        if kind != INCOME_SOURCE_CUSTOM:
+            custom_entry.grid_remove()
+        source_combo.bind("<<ComboboxSelected>>", lambda _event, item=built: self._on_income_source_choice(item))
+        freq_combo.bind("<<ComboboxSelected>>", self._commit_settings)
+        amount_entry.bind("<FocusOut>", self._commit_settings)
+        amount_entry.bind("<Return>", self._commit_settings)
+        custom_entry.bind("<FocusOut>", self._commit_settings)
+        custom_entry.bind("<Return>", self._commit_settings)
+        return built
+
+    def _rebuild_income_rows(self, sources):
+        host = getattr(self, "other_income_host", None)
+        if host is None:
+            return
+        previous_lock = getattr(self, "_settings_lock", False)
+        self._settings_lock = True
+        try:
+            for child in list(host.winfo_children()):
+                child.destroy()
+            self._income_rows = []
+            for index, source in enumerate((sources or [])[:MAX_INCOME_SOURCES]):
+                if not isinstance(source, dict):
+                    continue
+                self._income_rows.append(self._make_income_row(index, source))
+            self.settings_add_income = AppButton(host, text="Add Income", command=self._add_income_source)
+            self.settings_add_income.pack(anchor="w", pady=(4, 0))
+        finally:
+            self._settings_lock = previous_lock
+        self._apply_income_row_state()
+        canvas = getattr(self, "_settings_canvas", None)
+        if canvas is not None:
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+            except tk.TclError:
+                pass
+
+    def _apply_income_row_state(self):
+        enabled = not getattr(self, "sample_view", False)
+        state = "normal" if enabled else "disabled"
+        combo_state = "readonly" if enabled else "disabled"
+        for row in getattr(self, "_income_rows", []):
+            for name, widget_state in (
+                ("source", combo_state),
+                ("custom", state),
+                ("amount", state),
+                ("freq", combo_state),
+                ("remove", state),
+            ):
+                widget = row.get(name)
+                if widget is None:
+                    continue
+                try:
+                    widget.configure(state=widget_state)
+                except tk.TclError:
+                    pass
+        button = getattr(self, "settings_add_income", None)
+        if button is not None:
+            try:
+                button.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _on_income_source_choice(self, row):
+        custom = row.get("custom")
+        if custom is None:
+            return
+        if row["source_var"].get() == INCOME_SOURCE_CUSTOM:
+            custom.grid()
+        else:
+            custom.grid_remove()
+        self._commit_settings()
+
+    def _income_sources_from_form(self):
+        sources = []
+        for row in getattr(self, "_income_rows", []):
+            amount = parse_amount(row["amount_var"].get(), minimum=0, maximum=1e12, allow_blank=True)
+            if amount is None:
+                return None
+            kind = row["source_var"].get()
+            if kind not in INCOME_SOURCE_CHOICES and kind != INCOME_SOURCE_CUSTOM:
+                kind = "Other"
+            frequency = pay_frequency_key(row["freq_var"].get())
+            if frequency not in PAY_FREQUENCIES:
+                frequency = "biweekly"
+            custom = " ".join(row["custom_var"].get().split())[:40]
+            sources.append({
+                "source": kind,
+                "custom": custom if kind == INCOME_SOURCE_CUSTOM else "",
+                "amount": amount,
+                "frequency": frequency,
+            })
+        return sources
+
+    def _add_income_source(self):
+        if getattr(self, "_settings_lock", False) or self._block_sample_edit():
+            return
+        sources = self._income_sources_from_form()
+        if sources is None:
+            self.status_var.set("Use non-negative numbers for additional payment and income")
+            return
+        if len(sources) >= MAX_INCOME_SOURCES:
+            self.status_var.set(f"You can add up to {MAX_INCOME_SOURCES} income sources")
+            return
+        frequency = pay_frequency_key(self.freq_var.get())
+        if frequency not in PAY_FREQUENCIES:
+            frequency = "biweekly"
+        sources.append({"source": "Spouse", "custom": "", "amount": 0.0, "frequency": frequency})
+        self._rebuild_income_rows(sources)
+        self._commit_settings()
+
+    def _remove_income_source(self, index):
+        if getattr(self, "_settings_lock", False) or self._block_sample_edit():
+            return
+        sources = self._income_sources_from_form()
+        if sources is None:
+            self.status_var.set("Use non-negative numbers for additional payment and income")
+            return
+        if index < 0 or index >= len(sources):
+            return
+        sources.pop(index)
+        self._rebuild_income_rows(sources)
+        self._commit_settings()
+
+    def _wheel_steps(self, delta):
+        """Notches of a mouse wheel. A small high-resolution delta still moves one step."""
+        try:
+            delta = int(delta)
+        except (TypeError, ValueError):
+            return 0
+        if delta == 0:
+            return 0
+        steps = int(-delta / 120)
+        if steps == 0:
+            steps = -1 if delta > 0 else 1
+        return steps
+
+    def _view_overflows(self, widget, axis):
+        try:
+            first, last = widget.yview() if axis == "y" else widget.xview()
+        except (AttributeError, tk.TclError):
+            return False
+        return (last - first) < 0.999
+
+    def _scroll_under_pointer(self, event):
+        """Scroll the list under the pointer. Shift, or a sideways-only list, moves horizontally."""
+        number = getattr(event, "num", None)
+        shift = bool(getattr(event, "state", 0) & 0x0001)
+        if number == 4:
+            steps = -1
+        elif number == 5:
+            steps = 1
+        elif number in (6, 7):
+            steps = -1 if number == 6 else 1
+            shift = True
+        else:
+            steps = self._wheel_steps(getattr(event, "delta", 0))
+        if steps == 0:
+            return
+        widget = getattr(event, "widget", None)
+        schedule_parts = {
+            getattr(self, "sched_canvas", None),
+            getattr(self, "sched_inner", None),
+            getattr(self, "sched_frozen_canvas", None),
+            getattr(self, "sched_frozen_inner", None),
+        }
+        archive_parts = {
+            getattr(self, "archive_canvas", None),
+            getattr(self, "archive_inner", None),
+        }
+        while widget is not None:
+            if widget in schedule_parts and None not in schedule_parts:
+                if shift:
+                    self.sched_canvas.xview_scroll(steps, "units")
+                else:
+                    self._scroll_schedule_y("scroll", steps, "units")
+                return "break"
+            if widget in archive_parts and None not in archive_parts:
+                if shift:
+                    self.archive_canvas.xview_scroll(steps, "units")
+                else:
+                    self._archive_yview("scroll", steps, "units")
+                return "break"
+            if shift and self._view_overflows(widget, "x"):
+                widget.xview_scroll(steps, "units")
+                return "break"
+            if not shift and self._view_overflows(widget, "y"):
+                widget.yview_scroll(steps, "units")
+                return "break"
+            if not shift and self._view_overflows(widget, "x"):
+                widget.xview_scroll(steps, "units")
+                return "break"
+            widget = getattr(widget, "master", None)
 
     def _build_schedule_tab(self, parent):
         # Frozen Period/Pay Date plus a separately scrolling money grid
@@ -3647,28 +4003,11 @@ class DebtPayoffApp:
         tk.Misc.bind(self.sched_inner, "<Configure>", _fit_schedule_panes)
         self._fit_schedule_panes = _fit_schedule_panes
 
-        def _on_mousewheel(event):
-            x, y = self.root.winfo_pointerxy()
-            widget = self.root.winfo_containing(x, y)
-            schedule_parts = (
-                self.sched_canvas, self.sched_inner,
-                self.sched_frozen_canvas, self.sched_frozen_inner,
-            )
-            while widget is not None:
-                if widget in (getattr(self, "archive_canvas", None), getattr(self, "archive_inner", None)):
-                    self._archive_yview("scroll", int(-1 * (event.delta / 120)), "units")
-                    return
-                for name in ("debt_tree", "overview_debtor_sheet", "overview_type_sheet"):
-                    sheet = getattr(self, name, None)
-                    if sheet is not None and widget in (sheet, getattr(sheet, "inner", None)):
-                        sheet.yview_scroll(int(-1 * (event.delta / 120)), "units")
-                        return
-                if widget in schedule_parts:
-                    _sched_yview("scroll", int(-1 * (event.delta / 120)), "units")
-                    return
-                widget = widget.master
-
-        self.sched_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+        self._scroll_schedule_y = _sched_yview
+        if not getattr(self, "_wheel_bound", False):
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Button-6>", "<Button-7>"):
+                self.root.bind_all(sequence, self._scroll_under_pointer)
+            self._wheel_bound = True
 
         btn_frame = AppFrame(parent)
         btn_frame.pack(fill="x", padx=8, pady=6)
@@ -3728,31 +4067,18 @@ class DebtPayoffApp:
         self.overview_salary_year = tk.StringVar(value="$0.00")
         self.overview_salary_pay = tk.StringVar(value="$0.00")
         self.overview_salary_month = tk.StringVar(value="$0.00")
-        self.overview_spouse_year = tk.StringVar(value="$0.00")
-        self.overview_spouse_pay = tk.StringVar(value="$0.00")
-        self.overview_spouse_month = tk.StringVar(value="$0.00")
-        self.overview_other_year = tk.StringVar(value="$0.00")
-        self.overview_other_pay = tk.StringVar(value="$0.00")
-        self.overview_other_month = tk.StringVar(value="$0.00")
         self.overview_yearly_income = tk.StringVar(value="$0.00")
         self.overview_pay_income = tk.StringVar(value="$0.00")
         self.overview_monthly_income = tk.StringVar(value="$0.00")
+        self._overview_income_line_widgets = []
         AppLabel(income, text="Yearly Net Salary", style="OverviewValue.TLabel").grid(row=1, column=0, sticky="w", pady=3)
         AppLabel(income, textvariable=self.overview_salary_year, style="OverviewValue.TLabel", anchor="e").grid(row=1, column=1, sticky="ew", padx=value_pad)
         AppLabel(income, textvariable=self.overview_salary_pay, style="OverviewValue.TLabel", anchor="e").grid(row=1, column=2, sticky="ew", padx=value_pad)
         AppLabel(income, textvariable=self.overview_salary_month, style="OverviewValue.TLabel", anchor="e").grid(row=1, column=3, sticky="ew", padx=value_pad)
-        AppLabel(income, text="Spouse / Secondary Yearly Net Income", style="OverviewValue.TLabel").grid(row=2, column=0, sticky="w", pady=3)
-        AppLabel(income, textvariable=self.overview_spouse_year, style="OverviewValue.TLabel", anchor="e").grid(row=2, column=1, sticky="ew", padx=value_pad)
-        AppLabel(income, textvariable=self.overview_spouse_pay, style="OverviewValue.TLabel", anchor="e").grid(row=2, column=2, sticky="ew", padx=value_pad)
-        AppLabel(income, textvariable=self.overview_spouse_month, style="OverviewValue.TLabel", anchor="e").grid(row=2, column=3, sticky="ew", padx=value_pad)
-        AppLabel(income, text="Other Yearly Net Salary", style="OverviewValue.TLabel").grid(row=3, column=0, sticky="w", pady=3)
-        AppLabel(income, textvariable=self.overview_other_year, style="OverviewValue.TLabel", anchor="e").grid(row=3, column=1, sticky="ew", padx=value_pad)
-        AppLabel(income, textvariable=self.overview_other_pay, style="OverviewValue.TLabel", anchor="e").grid(row=3, column=2, sticky="ew", padx=value_pad)
-        AppLabel(income, textvariable=self.overview_other_month, style="OverviewValue.TLabel", anchor="e").grid(row=3, column=3, sticky="ew", padx=value_pad)
-        AppLabel(income, text="Total", style="OverviewValue.TLabel").grid(row=4, column=0, sticky="w", pady=(12, 2))
-        AppLabel(income, textvariable=self.overview_yearly_income, style="OverviewHero.TLabel", anchor="e").grid(row=4, column=1, sticky="ew", padx=value_pad, pady=(12, 2))
-        AppLabel(income, textvariable=self.overview_pay_income, style="OverviewHero.TLabel", anchor="e").grid(row=4, column=2, sticky="ew", padx=value_pad, pady=(12, 2))
-        AppLabel(income, textvariable=self.overview_monthly_income, style="OverviewHero.TLabel", anchor="e").grid(row=4, column=3, sticky="ew", padx=value_pad, pady=(12, 2))
+        self.overview_income_total_name = AppLabel(income, text="Total", style="OverviewValue.TLabel")
+        self.overview_income_total_year = AppLabel(income, textvariable=self.overview_yearly_income, style="OverviewHero.TLabel", anchor="e")
+        self.overview_income_total_pay = AppLabel(income, textvariable=self.overview_pay_income, style="OverviewHero.TLabel", anchor="e")
+        self.overview_income_total_month = AppLabel(income, textvariable=self.overview_monthly_income, style="OverviewHero.TLabel", anchor="e")
         income.grid_columnconfigure(0, weight=1)
         for column in (1, 2, 3):
             income.grid_columnconfigure(column, weight=1, uniform="income_value")
@@ -3792,7 +4118,7 @@ class DebtPayoffApp:
         debtor = AppSection(
             tables,
             text="Debt by Debtor",
-            note="Payoff Date with Estimated Snowball Payments",
+            note=PAYOFF_ADDITIONAL_NOTE,
             style="Overview.TLabelframe",
             padding=10,
         )
@@ -3800,7 +4126,13 @@ class DebtPayoffApp:
         self.overview_debtor_sheet = self._pack_sheet(debtor)
         self.overview_debtor = debtor
 
-        types = AppSection(tables, text="Debt by Type", style="Overview.TLabelframe", padding=10)
+        types = AppSection(
+            tables,
+            text="Debt by Type",
+            note=PAYOFF_ADDITIONAL_NOTE,
+            style="Overview.TLabelframe",
+            padding=10,
+        )
         types.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self.overview_type_sheet = self._pack_sheet(types)
         self.overview_types = types
@@ -3818,6 +4150,32 @@ class DebtPayoffApp:
             {"title": "Payoff Date", "anchor": "center", "minsize": 150, "weight": 2, **center},
         )
 
+    def _show_overview_income_lines(self, summary, money):
+        income = self.overview_income
+        for widget in getattr(self, "_overview_income_line_widgets", []):
+            try:
+                widget.destroy()
+            except tk.TclError:
+                pass
+        self._overview_income_line_widgets = []
+        value_pad = (16, 0)
+        row = 2
+        for line in summary.get("income_lines") or []:
+            name = AppLabel(income, text=line["label"], style="OverviewValue.TLabel", wraplength=180)
+            year = AppLabel(income, text=money(line["yearly"]), style="OverviewValue.TLabel", anchor="e")
+            pay = AppLabel(income, text=money(line["pay"]), style="OverviewValue.TLabel", anchor="e")
+            month = AppLabel(income, text=money(line["monthly"]), style="OverviewValue.TLabel", anchor="e")
+            name.grid(row=row, column=0, sticky="w", pady=3)
+            year.grid(row=row, column=1, sticky="ew", padx=value_pad)
+            pay.grid(row=row, column=2, sticky="ew", padx=value_pad)
+            month.grid(row=row, column=3, sticky="ew", padx=value_pad)
+            self._overview_income_line_widgets.extend((name, year, pay, month))
+            row += 1
+        self.overview_income_total_name.grid(row=row, column=0, sticky="w", pady=(12, 2))
+        self.overview_income_total_year.grid(row=row, column=1, sticky="ew", padx=value_pad, pady=(12, 2))
+        self.overview_income_total_pay.grid(row=row, column=2, sticky="ew", padx=value_pad, pady=(12, 2))
+        self.overview_income_total_month.grid(row=row, column=3, sticky="ew", padx=value_pad, pady=(12, 2))
+
     def refresh_overview(self):
         if not hasattr(self, "overview_debtor_sheet"):
             return
@@ -3828,12 +4186,7 @@ class DebtPayoffApp:
         self.overview_salary_year.set(money(summary["salary_yearly"]))
         self.overview_salary_pay.set(money(summary["salary_pay"]))
         self.overview_salary_month.set(money(summary["salary_monthly"]))
-        self.overview_spouse_year.set(money(summary["spouse_yearly"]))
-        self.overview_spouse_pay.set(money(summary["spouse_pay"]))
-        self.overview_spouse_month.set(money(summary["spouse_monthly"]))
-        self.overview_other_year.set(money(summary["other_yearly"]))
-        self.overview_other_pay.set(money(summary["other_pay"]))
-        self.overview_other_month.set(money(summary["other_monthly"]))
+        self._show_overview_income_lines(summary, money)
         self.overview_yearly_income.set(money(summary["yearly_income"]))
         self.overview_pay_income.set("—" if summary["pay_income"] is None else money(summary["pay_income"]))
         self.overview_monthly_income.set(money(summary["monthly_income"]))
@@ -3882,6 +4235,7 @@ class DebtPayoffApp:
             entry = dict(summary["by_type"][name])
             entry["name"] = name
             type_rows.append(entry)
+        type_rows = overview_type_order(type_rows)
         self.overview_type_sheet.render(
             self._overview_sheet_columns("Debt Type"), sheet_rows(type_rows), fill_width=True, prominent_header=True,
         )
@@ -3905,15 +4259,16 @@ class DebtPayoffApp:
                 self._debts_by_id[int(debt["id"])] = debt
             except (TypeError, ValueError):
                 continue
-        ranked = assign_payoff_ranks(self.debts)
+        ranked = assign_payoff_ranks(self.debts, still_open=self._rank_still_open)
         _dates, _overall, payoff_by_id = debt_free_dates_by_type(
             self.debts, self.settings, extras_by_period=self.extras_by_period,
         )
-        stored_paid = [debt for debt in self.debts if not _is_active_debt(debt)]
-        stored_paid.sort(key=lambda debt: int(debt.get("id") or 0))
+        ranked_ids = {id(debt) for debt in ranked}
+        rest = [debt for debt in self.debts if id(debt) not in ranked_ids]
+        rest.sort(key=lambda debt: (0 if _is_active_debt(debt) else 1, int(debt.get("id") or 0)))
         open_debts = []
         paid = []
-        for debt in ranked + stored_paid:
+        for debt in ranked + rest:
             if self._debt_total_now(debt) < 0.5:
                 paid.append(debt)
             else:
@@ -3967,7 +4322,7 @@ class DebtPayoffApp:
         if self._block_sample_edit():
             return
         self.push_undo()
-        assign_payoff_ranks(self.debts, ordered)
+        assign_payoff_ranks(self.debts, ordered, still_open=self._rank_still_open)
         self.recalculate()
 
     def move_debt(self, direction):
@@ -3979,7 +4334,7 @@ class DebtPayoffApp:
         if debt is None or self._debt_total_now(debt) < 0.5:
             self.status_var.set("Only unpaid debts can be ranked")
             return
-        ordered = assign_payoff_ranks(self.debts)
+        ordered = assign_payoff_ranks(self.debts, still_open=self._rank_still_open)
         try:
             index = ordered.index(debt)
         except ValueError:
@@ -4153,8 +4508,9 @@ class DebtPayoffApp:
         canvas.bind("<Configure>", fit_list)
 
         def on_wheel(event):
-            if inner.winfo_reqheight() > canvas.winfo_height() + 2:
-                canvas.yview_scroll(int(-event.delta / 120), "units")
+            steps = self._wheel_steps(getattr(event, "delta", 0))
+            if steps and inner.winfo_reqheight() > canvas.winfo_height() + 2:
+                canvas.yview_scroll(steps, "units")
             return "break"
 
         def bind_wheel(widget):
@@ -4215,14 +4571,18 @@ class DebtPayoffApp:
         AppLabel(parent, text=text, style="Header.TLabel").grid(row=row, column=0, sticky="w", pady=6, padx=(0, 16))
 
     def _format_valid_money_fields(self):
+        previous_lock = getattr(self, "_settings_lock", False)
         self._settings_lock = True
         try:
-            for var in (self.starting_var, self.salary_var, self.spouse_var, self.other_income_var):
+            money_vars = [self.starting_var, self.salary_var]
+            for row in getattr(self, "_income_rows", []):
+                money_vars.append(row["amount_var"])
+            for var in money_vars:
                 formatted = format_money_entry(var.get())
                 if formatted is not None:
                     var.set(formatted)
         finally:
-            self._settings_lock = False
+            self._settings_lock = previous_lock
 
     def _sync_settings_form(self):
         self._settings_lock = True
@@ -4236,16 +4596,8 @@ class DebtPayoffApp:
             self.proj_var.set(str(self.settings.get("projection_periods", 120)))
             if hasattr(self, "salary_var"):
                 self.salary_var.set(format_money_entry(self.settings.get("yearly_net_salary", 0)))
-            if hasattr(self, "spouse_var"):
-                self.spouse_var.set(format_money_entry(self.settings.get("spouse_salary", 0)))
-            if hasattr(self, "spouse_freq_var"):
-                freq = self.settings.get("spouse_income_frequency", "biweekly")
-                self.spouse_freq_var.set(pay_frequency_label(freq if pay_frequency_key(freq) in PAY_FREQUENCIES else "biweekly"))
-            if hasattr(self, "other_income_var"):
-                self.other_income_var.set(format_money_entry(self.settings.get("other_income", 0)))
-            if hasattr(self, "other_freq_var"):
-                freq = self.settings.get("other_income_frequency", "biweekly")
-                self.other_freq_var.set(pay_frequency_label(freq if pay_frequency_key(freq) in PAY_FREQUENCIES else "biweekly"))
+            if hasattr(self, "other_income_host"):
+                self._rebuild_income_rows(self.settings.get("other_incomes") or [])
             if hasattr(self, "appearance_var"):
                 self.appearance_var.set("Dark" if self.settings.get("appearance") == "dark" else "Light")
         finally:
@@ -4272,17 +4624,10 @@ class DebtPayoffApp:
             return
         starting = parse_amount(self.starting_var.get(), minimum=0, maximum=1e12, allow_blank=True)
         salary = parse_amount(self.salary_var.get(), minimum=0, maximum=1e12, allow_blank=True)
-        spouse = parse_amount(self.spouse_var.get(), minimum=0, maximum=1e12, allow_blank=True)
-        other_income = parse_amount(self.other_income_var.get(), minimum=0, maximum=1e12, allow_blank=True)
-        if None in (starting, salary, spouse, other_income):
+        other_incomes = self._income_sources_from_form()
+        if None in (starting, salary) or other_incomes is None:
             self.status_var.set("Use non-negative numbers for additional payment and income")
             return
-        spouse_freq = income_frequency_key(self.spouse_freq_var.get() if hasattr(self, "spouse_freq_var") else "biweekly")
-        other_freq = income_frequency_key(self.other_freq_var.get() if hasattr(self, "other_freq_var") else "biweekly")
-        if spouse_freq not in PAY_FREQUENCIES:
-            spouse_freq = "biweekly"
-        if other_freq not in PAY_FREQUENCIES:
-            other_freq = "biweekly"
         proposed = {
             "frequency": frequency,
             "first_pay_date": first.isoformat(),
@@ -4290,16 +4635,25 @@ class DebtPayoffApp:
             "projection_periods": periods,
             "starting_additional": starting,
             "yearly_net_salary": salary,
-            "spouse_salary": spouse,
-            "other_income": other_income,
-            "spouse_income_frequency": spouse_freq,
-            "other_income_frequency": other_freq,
+            "other_incomes": other_incomes,
+            "spouse_salary": 0.0,
+            "other_income": 0.0,
             "income_entered_as_yearly": True,
         }
         current = {key: self.settings.get(key) for key in proposed}
         current["projection_periods"] = parse_period_count(current.get("projection_periods"))
         for key in ("starting_additional", "yearly_net_salary", "spouse_salary", "other_income"):
             current[key] = parse_amount(current.get(key), minimum=0, allow_blank=True) or 0.0
+        current["other_incomes"] = [
+            {
+                "source": item.get("source"),
+                "custom": item.get("custom") or "",
+                "amount": parse_amount(item.get("amount"), minimum=0, allow_blank=True) or 0.0,
+                "frequency": item.get("frequency") if item.get("frequency") in PAY_FREQUENCIES else "biweekly",
+            }
+            for item in (current.get("other_incomes") or [])
+            if isinstance(item, dict)
+        ]
         if proposed == current:
             if self.status_var.get() in (
                 "Choose a pay frequency",
@@ -5007,11 +5361,20 @@ class DebtPayoffApp:
         paid_debts = [d for d in debts if not _is_active_debt(d)]
         return active_debts + paid_debts
 
+    def _rank_still_open(self, debt):
+        """True when this debt still has a balance on the payday now in effect."""
+        return self._debt_total_now(debt) >= 0.5
+
     def _schedule_column_debts(self, include_hidden=False):
-        """Pay Schedule columns follow Debts-tab Payoff Rank. Paid-off stay last."""
+        """Open debts follow Payoff Rank. A paid-off debt still on the schedule sits at the right, before Total Debt."""
         debts = self._ordered_debts(include_hidden=include_hidden)
-        unpaid = [debt for debt in debts if _is_active_debt(debt)]
-        paid = [debt for debt in debts if not _is_active_debt(debt)]
+        unpaid = []
+        paid = []
+        for debt in debts:
+            if _is_active_debt(debt) and self._rank_still_open(debt):
+                unpaid.append(debt)
+            else:
+                paid.append(debt)
         unpaid.sort(key=_payoff_rank_key)
         return unpaid + paid
 
@@ -6091,8 +6454,7 @@ class DebtPayoffApp:
             archive.configure(state=state)
         for name in (
             "settings_appearance", "settings_first_pay", "settings_balance_as_of",
-            "settings_starting", "settings_proj", "settings_salary", "settings_freq",
-            "settings_spouse", "settings_spouse_freq", "settings_other", "settings_other_freq",
+            "settings_starting", "settings_proj",             "settings_salary", "settings_freq",
         ):
             widget = getattr(self, name, None)
             if widget is None:
@@ -6104,6 +6466,7 @@ class DebtPayoffApp:
                 widget.configure(state=widget_state)
             except tk.TclError:
                 pass
+        self._apply_income_row_state()
         menu = getattr(self, "_file_menu", None)
         if menu is not None:
             for label in ("Undo", "Redo"):
@@ -6346,7 +6709,7 @@ class DebtPayoffApp:
         _dates, _overall, payoff_by_id = debt_free_dates_by_type(
             self.debts, self.settings, extras_by_period=self.extras_by_period,
         )
-        debt_headers = ["ID", "Short Name", "Full Name", "Current", "Rate", "Minimum Payment", "Next Due", "Payment Frequency", "Debt Type", "Payoff Rank", "Estimated Payoff"]
+        debt_headers = ["ID", "Short Name", "Full Name", "Current", "Rate", "Minimum Payment", "Next Due", "Payment Frequency", "Debt Type", "Payoff Rank", "Estimated Payoff with Additional Payments"]
         for col, h in enumerate(debt_headers, 1):
             cell = ws2.cell(1, col, h)
             cell.font = Font(bold=True, color="FFFFFF")
@@ -6409,16 +6772,16 @@ class DebtPayoffApp:
         help_text = """Debt Payoff Planner
 
 1. Settings
-Set how often you are paid, the payday your balances belong to, and the extra you can add each payday. Semi-monthly paydays stay on the same two calendar days each month. A short month uses its last day when the later day does not exist. Yearly take-home pay is optional. It feeds the income and debt-to-income figures on Overview. Pay Period Average divides each yearly amount by that line's number of paychecks.
+Set how often you are paid, the payday your balances belong to, and the extra you can add each payday. Semi-monthly paydays stay on the same two calendar days each month. A short month uses its last day when the later day does not exist. Yearly take-home pay is optional. It feeds the income and debt-to-income figures on Overview. Pay Period Average divides each yearly amount by that line's number of paychecks. Other Yearly Income can be added more than once. Choose Spouse, Second Job, Business, or Other, or enter a source name. Overview uses that name on the income line. An amount already saved as Spouse / Secondary or Other Yearly Net Salary is kept as an Other source until you change it.
 
 2. Debts
-Add each balance, rate, minimum payment, and due day. Type the annual rate as 0.032, 3.2, or 3.2%. Those are the same rate. A number of 1 or higher is a percent, so 1 means 1%. A number below 1, with no percent sign, is the decimal. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, its minimum joins the extra for the debts still open.
+Add each balance, rate, minimum payment, and due day. Type the annual rate as 0.032, 3.2, or 3.2%. Those are the same rate. A number of 1 or higher is a percent, so 1 means 1%. A number below 1, with no percent sign, is the decimal. Current Balance is what remains on the payday now in effect, after that day's minimum, interest, and any extra entered on the Pay Schedule. Rank 1 gets the extra payment first. Drag a row, or use Move Up and Move Down, to change that order. When a debt is paid off, the debts still open move up in rank. If that debt is still on the Pay Schedule, its column moves to the right, just before Total Debt. Its minimum joins the extra for the debts still open.
 
 3. Pay Schedule
 Each row is one payday. A payday that has not arrived shows the balance at the start of that day. On that day it shows the balance after the minimum, interest, and extra. The column titles stay in place while you scroll. Double-click a row to record an extra for that day. Archive Completed Pay Periods files past paydays. Those rows stay under Archives and do not change later.
 
 4. Overview, Charts, and Interest
-Overview is the snapshot: balances, payoff dates, and debt-to-income. Remaining on Overview is the same balance as Current Balance on Debts: what is left on the payday now in effect, after that day's minimum, interest, and extra. Debt by Debtor labels its payoff date as the date with estimated snowball payments. Charts and Interest compare extra payments in rank order with minimum payments only. A change on any tab updates these figures immediately.
+Overview is the snapshot: balances, payoff dates, and debt-to-income. Remaining on Overview is the same balance as Current Balance on Debts: what is left on the payday now in effect, after that day's minimum, interest, and extra. Debt by Debtor, Debt by Type, and Estimated Payoff on Debts are the date with estimated additional payments. Charts and Interest compare additional payments in rank order with minimum payments only. A change on any tab updates these figures immediately.
 
 5. Saving
 File → Save stores the plan and opens it next time. A sample plan is view only. Create your own plan, or use Save As, when you are ready to edit.
